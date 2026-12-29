@@ -17,6 +17,10 @@ import helpers.gemm_simd;
 // ids from 12: gemm_simd's run to 8 (WG_x, WG_y, HAS_BIAS, ACTIVATION and B_KMAJOR are its), matmul_simd's to 11
 [[vk::constant_id(12)]] const uint TILED_A_MMAJOR = 0;
 [[vk::constant_id(13)]] const uint SPLIT_K = 1;
+// bfloat16 operands (native or emulated: the kernel only moves their bits): each 4-element load is 8 bytes, widened to
+// float32 (the high half of a float32's bits) on its way to registers, so the rest of the kernel is the float32 one
+[[vk::constant_id(15)]] const uint TILED_BF16 = 0;
+static const uint TT_ELEM = TILED_BF16 == 1 ? 2 : 4; // bytes per element
 
 static const uint TT_M = 128;
 static const uint TT_N = 128;
@@ -47,7 +51,15 @@ struct MatmulTiledPushConstants
     float beta;
 }
 
-uint4 load4(uint64_t base, uint element) { return loadAligned<16>((uint4*)(base + uint64_t(element) * 4)); }
+uint4 load4(uint64_t base, uint element)
+{
+    if (TILED_BF16 == 1)
+    {
+        uint2 v = loadAligned<8>((uint2*)(base + uint64_t(element) * 2));
+        return uint4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u);
+    }
+    return loadAligned<16>((uint4*)(base + uint64_t(element) * 4));
+}
 
 // one operand's share of a tile, staged in registers between the global read and the shared-memory write.
 // K-contiguous (A, or a K-major B): item i is row i / 4 of the tile, k 4 * (i % 4) .. +4, so 4 lanes read one row's
@@ -104,7 +116,7 @@ struct Operand
 
 [shader("compute")]
 [numthreads(8, 16, 1)]
-void matmul_tiled_main<T : ITorchVulkan>( // built for float32 only; T matches the other matmul entry points
+void matmul_tiled_main<T : ITorchVulkan>( // built for float32 and bfloat16; T matches the other matmul entry points
     uint3 li : SV_GroupThreadID,
     uint3 wg : SV_GroupID,
     uniform MatmulTiledPushConstants pcs) where T.Accum == float
@@ -117,12 +129,12 @@ void matmul_tiled_main<T : ITorchVulkan>( // built for float32 only; T matches t
     uint k_end = SPLIT_K > 1 ? min(pcs.K, k_begin + pcs.k_split) : pcs.K;
 
     Operand a, b;
-    a.base = pcs.tensor_a + uint64_t(batch) * pcs.strides_A.batch * 4;
+    a.base = pcs.tensor_a + uint64_t(batch) * pcs.strides_A.batch * TT_ELEM;
     a.k_contiguous = TILED_A_MMAJOR == 0;
     a.along = a.k_contiguous ? pcs.strides_A.row : pcs.strides_A.col;
     a.first = m0;
     a.limit = pcs.M;
-    b.base = pcs.tensor_b + uint64_t(batch) * pcs.strides_B.batch * 4;
+    b.base = pcs.tensor_b + uint64_t(batch) * pcs.strides_B.batch * TT_ELEM;
     b.k_contiguous = B_KMAJOR == 1;
     b.along = b.k_contiguous ? pcs.strides_B.col : pcs.strides_B.row;
     b.first = n0;

@@ -175,7 +175,12 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
 
     TuneSpace space = make_space();
     uint64_t tuned_id = fnv(tuned.id(), &TUNE_SCHEMA_VERSION, sizeof(TUNE_SCHEMA_VERSION));
-    for (const TuneParam& p : space.params) tuned_id = fnv(tuned_id, p.name.data(), p.name.size() + 1);
+    // a stored choice holds for the same parameters and options: one picked before a new option (a kernel added to
+    // the space) would otherwise be kept, and the new option never timed
+    for (const TuneParam& p : space.params) {
+        tuned_id = fnv(tuned_id, p.name.data(), p.name.size() + 1);
+        tuned_id = fnv(tuned_id, p.options.data(), p.options.size() * sizeof(uint32_t));
+    }
 
     const uint64_t hash = torchvulkan::SHADER_BINARIES[binary].hash;
     TuneConfig cached;

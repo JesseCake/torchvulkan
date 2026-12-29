@@ -242,8 +242,9 @@ bool matmul_dot2_vec_loads(const MatmulOperands& ops, int64_t b0)
     return vec_a && vec_b;
 }
 
-// matmul_tiled.slang: 128 x 128 tiles of 8 x 16 threads, every load 16 bytes. float32 (matmul_tiled_main) has K tiles
-// of 16; float16 (matmul_tiled_half_main) packed half math and K tiles of 32
+// matmul_tiled.slang: 128 x 128 tiles of 8 x 16 threads. float32 (matmul_tiled_main) has K tiles of 16 and 16-byte
+// loads, bfloat16 the same kernel with 8-byte loads widened to float32; float16 (matmul_tiled_half_main) packed half
+// math, K tiles of 32 and 16-byte loads
 const uint32_t MATMUL_TILED_TILE = 128;
 
 uint32_t matmul_tiled_k(c10::ScalarType dtype) { return dtype == at::kHalf ? 32 : 16; }
@@ -259,14 +260,16 @@ bool matmul_packed_half_allowed()
 // a 16-byte vector's elements, as its other strides are, with a 16-byte aligned base, so its loads are whole vectors
 bool matmul_tiled_operand_ok(const at::Tensor& t, int64_t b0, int64_t batch)
 {
-    const int64_t vec = 16 / static_cast<int64_t>(t.element_size());
+    // bfloat16 loads 4 elements (8 bytes) at a time, as float32 does, and widens them
+    const int64_t vec = t.scalar_type() == at::kBFloat16 ? 4 : 16 / static_cast<int64_t>(t.element_size());
+    const int64_t align = vec * static_cast<int64_t>(t.element_size());
     bool cols_contiguous = t.stride(2) == 1;
     bool rows_contiguous = !cols_contiguous && t.stride(1) == 1;
     if (!cols_contiguous && !rows_contiguous) return false;
     int64_t inner = cols_contiguous ? t.size(2) : t.size(1);
     int64_t outer_stride = cols_contiguous ? t.stride(1) : t.stride(2);
     if (inner % vec != 0 || outer_stride % vec != 0 || (batch > 1 && t.stride(0) % vec != 0)) return false;
-    return (get_tensor_address(t) + batch_offset(t, b0)) % 16 == 0;
+    return (get_tensor_address(t) + batch_offset(t, b0)) % align == 0;
 }
 
 // the tiled kernel for this dtype, if the device and the caller's precision settings allow one
@@ -274,7 +277,8 @@ std::optional<torchvulkan::Kernel> matmul_tiled_kernel(DeviceContext* device, c1
 {
     const auto& limits = device->properties.limits;
     if (8 * 16 > limits.maxComputeWorkGroupInvocations || 2 * 16 * (128 + 4) * 4 > limits.maxComputeSharedMemorySize) return std::nullopt;
-    if (dtype == at::kFloat && can_dispatch(device, torchvulkan::Kernel::MATMUL_TILED, dtype)) return torchvulkan::Kernel::MATMUL_TILED;
+    if ((dtype == at::kFloat || dtype == at::kBFloat16) && can_dispatch(device, torchvulkan::Kernel::MATMUL_TILED, dtype))
+        return torchvulkan::Kernel::MATMUL_TILED;
     if (dtype == at::kHalf && matmul_packed_half_allowed() && can_dispatch(device, torchvulkan::Kernel::MATMUL_TILED_HALF, dtype))
         return torchvulkan::Kernel::MATMUL_TILED_HALF;
     return std::nullopt;
@@ -389,6 +393,7 @@ TuneDispatch matmul_tiled_dispatch(
         .B_KMAJOR = b_kmajor,
         .TILED_A_MMAJOR = a_mmajor,
         .SPLIT_K = split,
+        .TILED_BF16 = static_cast<uint32_t>(dtype == at::kBFloat16),
     };
     auto push = matmul_tiled_push<kernels::MatmulTiled::Push>(io, ops, other, out, partial, has_bias, alpha, beta, split, k_split, b0);
     return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_TILED, dtype}, device->default_subgroup_size, spec, push, io,
