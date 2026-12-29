@@ -258,6 +258,19 @@ bool matmul_packed_half_allowed()
 
 // an operand of the tiled kernel, [batch, rows, cols]: contiguous along one of its matrix dims, which is a multiple of
 // a 16-byte vector's elements, as its other strides are, with a 16-byte aligned base, so its loads are whole vectors
+bool matmul_tiled_operand_ok(const at::Tensor& t, int64_t b0, int64_t batch);
+
+// how the float32 / bfloat16 kernel loads an operand: in vectors, element by element (contiguous along one matrix
+// dim, of any size or stride), or not at all
+enum class TiledLoad { NONE, VECTOR, SCALAR };
+
+TiledLoad matmul_tiled_load(const at::Tensor& t, int64_t b0, int64_t batch)
+{
+    if (matmul_tiled_operand_ok(t, b0, batch)) return TiledLoad::VECTOR;
+    if (t.scalar_type() == at::kHalf || (t.stride(2) != 1 && t.stride(1) != 1)) return TiledLoad::NONE;
+    return TiledLoad::SCALAR;
+}
+
 bool matmul_tiled_operand_ok(const at::Tensor& t, int64_t b0, int64_t batch)
 {
     // bfloat16 loads 4 elements (8 bytes) at a time, as float32 does, and widens them
@@ -288,7 +301,7 @@ std::optional<torchvulkan::Kernel> matmul_tiled_kernel(DeviceContext* device, c1
 bool matmul_tiled_fits(DeviceContext* device, c10::ScalarType dtype, const at::Tensor& self, const at::Tensor& other, int64_t B)
 {
     return matmul_tiled_kernel(device, dtype) && self.scalar_type() == dtype && other.scalar_type() == dtype &&
-           matmul_tiled_operand_ok(self, 0, B) && matmul_tiled_operand_ok(other, 0, B);
+           matmul_tiled_load(self, 0, B) != TiledLoad::NONE && matmul_tiled_load(other, 0, B) != TiledLoad::NONE;
 }
 
 // the tuners' tiled parameter: 0 the SIMD or dot2 kernel, 1 the tiled kernel, 2 the tiled kernel on an N-major copy
@@ -394,6 +407,8 @@ TuneDispatch matmul_tiled_dispatch(
         .TILED_A_MMAJOR = a_mmajor,
         .SPLIT_K = split,
         .TILED_BF16 = static_cast<uint32_t>(dtype == at::kBFloat16),
+        .TILED_A_SCALAR = static_cast<uint32_t>(matmul_tiled_load(ops.self_b, b0, batch) == TiledLoad::SCALAR),
+        .TILED_B_SCALAR = static_cast<uint32_t>(matmul_tiled_load(other, b0, batch) == TiledLoad::SCALAR),
     };
     auto push = matmul_tiled_push<kernels::MatmulTiled::Push>(io, ops, other, out, partial, has_bias, alpha, beta, split, k_split, b0);
     return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_TILED, dtype}, device->default_subgroup_size, spec, push, io,

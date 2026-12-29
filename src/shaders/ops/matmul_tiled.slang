@@ -21,6 +21,10 @@ import helpers.gemm_simd;
 // float32 (the high half of a float32's bits) on its way to registers, so the rest of the kernel is the float32 one
 [[vk::constant_id(15)]] const uint TILED_BF16 = 0;
 static const uint TT_ELEM = TILED_BF16 == 1 ? 2 : 4; // bytes per element
+// an operand whose contiguous dim (or another stride) isn't a multiple of 4 elements (a 7 x 7 convolution's 49
+// positions) loads its 4-element runs one element at a time, each bounds-checked; the tile and the math are the same
+[[vk::constant_id(16)]] const uint TILED_A_SCALAR = 0;
+[[vk::constant_id(17)]] const uint TILED_B_SCALAR = 0;
 
 static const uint TT_M = 128;
 static const uint TT_N = 128;
@@ -61,6 +65,19 @@ uint4 load4(uint64_t base, uint element)
     return loadAligned<16>((uint4*)(base + uint64_t(element) * 4));
 }
 
+// one element as float32 bits; a bfloat16 is read through the aligned word holding it (buffers start aligned and are
+// rounded up to whole words, so the word is inside the buffer)
+uint load1(uint64_t base, uint element)
+{
+    if (TILED_BF16 == 1)
+    {
+        uint64_t at = base + uint64_t(element) * 2;
+        uint w = loadAligned<4>((uint*)(at & ~uint64_t(3)));
+        return (at & 2) != 0 ? (w & 0xffff0000u) : (w << 16);
+    }
+    return loadAligned<4>((uint*)(base + uint64_t(element) * 4));
+}
+
 // one operand's share of a tile, staged in registers between the global read and the shared-memory write.
 // K-contiguous (A, or a K-major B): item i is row i / 4 of the tile, k 4 * (i % 4) .. +4, so 4 lanes read one row's
 // 64 contiguous bytes. MN-contiguous (an M-major A, an N-major B): item i is K row i / 32, columns 4 * (i % 32) .. +4.
@@ -71,6 +88,7 @@ struct Operand
     uint first;    // the tile's first row or column (m0 or n0)
     uint limit;    // M or N
     bool k_contiguous;
+    bool scalar;   // load element by element (TILED_A_SCALAR / TILED_B_SCALAR)
     uint4 r[TT_ITEMS];
 
     [mutating] void fetch(uint t, uint k0, uint K)
@@ -83,6 +101,17 @@ struct Operand
             else { k = k0 + item / 32; mn = first + 4 * (item % 32); }
             // load unconditionally from a clamped address and select after: a load under a branch makes the
             // compiler wait for it at the branch's end, which serialises the tile's loads and defeats the prefetch
+            if (scalar)
+            {
+                [unroll] for (uint q = 0; q < 4; q++)
+                {
+                    uint mq = k_contiguous ? mn : mn + q, kq = k_contiguous ? k + q : k;
+                    bool in_q = mq < limit && kq < K;
+                    uint e = load1(base, in_q ? (k_contiguous ? mq * along + kq : kq * along + mq) : 0);
+                    r[p][q] = in_q ? e : 0u;
+                }
+                continue;
+            }
             bool inside = mn < limit && k < K;
             uint4 v = load4(base, inside ? (k_contiguous ? mn * along + k : k * along + mn) : 0);
             r[p] = inside ? v : uint4(0);
@@ -134,6 +163,8 @@ void matmul_tiled_main<T : ITorchVulkan>( // built for float32 and bfloat16; T m
     a.along = a.k_contiguous ? pcs.strides_A.row : pcs.strides_A.col;
     a.first = m0;
     a.limit = pcs.M;
+    a.scalar = TILED_A_SCALAR == 1;
+    b.scalar = TILED_B_SCALAR == 1;
     b.base = pcs.tensor_b + uint64_t(batch) * pcs.strides_B.batch * TT_ELEM;
     b.k_contiguous = B_KMAJOR == 1;
     b.along = b.k_contiguous ? pcs.strides_B.col : pcs.strides_B.row;
