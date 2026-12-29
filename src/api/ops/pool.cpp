@@ -14,6 +14,7 @@
 #include <ATen/ops/fractional_max_pool2d_backward_meta.h>
 #include <ATen/native/Pool.h>
 #include <ATen/native/FractionalMaxPooling.h>
+#include <algorithm>
 #include <array>
 #include <tuple>
 #include <vector>
@@ -82,7 +83,12 @@ void dispatch_pool_shader(
     metadataBuilder.push_array(params, 21);
     Metadata metadata = metadataBuilder.build();
 
-    kernels::Pool::Spec spec{.MODE = mode, .WG_x = workgroupSizeX};
+    // 32-bit index arithmetic when nothing it computes can reach 2^31 (pool.slang's NARROW)
+    const int64_t limit = int64_t(1) << 31;
+    bool narrow = static_cast<int64_t>(count) < limit && input.numel() < limit && output.numel() < limit;
+    for (int a = 0; a < 3; a++) narrow = narrow && (g.in[a] + 1) * (g.out[a] + 1) < limit;
+
+    kernels::Pool::Spec spec{.MODE = mode, .WG_x = workgroupSizeX, .NARROW = narrow ? 1u : 0u};
     bool reads_indices = mode == PoolMode::MAX_BACKWARD || mode == PoolMode::ADAPTIVE_MAX_BACKWARD;
     Bindings io;
     kernels::Pool::Push push{
@@ -388,9 +394,23 @@ PoolGeometry adaptive_geometry(const at::Tensor& self, int64_t dims, at::IntArra
     return g;
 }
 
+// a 1 x 1 (x 1) output averages each whole plane: the coalesced reduction beats one thread per plane summing it alone
+bool global_pool(at::IntArrayRef output_size)
+{
+    return std::all_of(output_size.begin(), output_size.end(), [](int64_t s) { return s == 1; });
+}
+
+std::vector<int64_t> spatial_dims(const at::Tensor& self, int64_t dims)
+{
+    std::vector<int64_t> out;
+    for (int64_t d = self.dim() - dims; d < self.dim(); d++) out.push_back(d);
+    return out;
+}
+
 at::Tensor adaptive_avg_pool_forward(const at::Tensor& self, int64_t dims, at::IntArrayRef output_size, const char* name)
 {
     PoolGeometry g = adaptive_geometry(self, dims, output_size, name);
+    if (global_pool(output_size)) return at::mean(self, spatial_dims(self, dims), /*keepdim=*/true);
     at::ScalarType dtype = pool_dtype(self);
     at::Tensor output = at::empty(output_shape(self, dims, g), self.options().dtype(dtype));
     dispatch_pool_shader(self.to(dtype).contiguous(), output, at::Tensor(), at::Tensor(), g, PoolMode::ADAPTIVE_AVG,
@@ -413,6 +433,11 @@ at::Tensor adaptive_avg_pool_backward(const at::Tensor& grad_output, const at::T
     check_adaptive_grad_output(grad_output, self, dims == 2 ? "adaptive_avg_pool2d_backward" : "adaptive_avg_pool3d_backward");
     std::vector<int64_t> output_size(grad_output.sizes().end() - dims, grad_output.sizes().end());
     PoolGeometry g = adaptive_geometry(self, dims, output_size, "adaptive_avg_pool_backward");
+    if (global_pool(output_size)) {
+        // each input's gradient is its plane's output gradient over the plane's size, as the CPU divides it
+        at::Tensor share = at::div(grad_output, static_cast<double>(inputs_per_plane(g)));
+        return share.expand(self.sizes()).contiguous(self.suggest_memory_format());
+    }
     at::ScalarType dtype = pool_dtype(grad_output);
     at::Tensor grad_input = at::empty(self.sizes(), grad_output.options().dtype(dtype));
     dispatch_pool_shader(grad_output.to(dtype).contiguous(), grad_input, at::Tensor(), at::Tensor(), g, PoolMode::ADAPTIVE_AVG_BACKWARD,

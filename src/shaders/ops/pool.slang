@@ -5,6 +5,10 @@ import core.indexing;
 
 [[vk::constant_id(0)]] public const uint MODE = 0;
 [[vk::constant_id(1)]] public const uint WG_x = 0;
+// 1 when every element count, and every in * out product of the adaptive windows, is below 2^31: index arithmetic
+// then runs in 32 bits. GPUs have no 64-bit integer division, so each 64-bit / or % is a long instruction sequence,
+// and a thread here does several before it loads anything
+[[vk::constant_id(2)]] public const uint NARROW = 0;
 
 public struct Metadata
 {
@@ -53,8 +57,55 @@ Geometry loadGeometry(uint64_t address)
     return g;
 }
 
-int adaptiveStart(int o, int input, int output) { return int((int64_t(o) * input) / output); }
-int adaptiveEnd(int o, int input, int output) { return int((int64_t(o + 1) * input + output - 1) / output); }
+int adaptiveStart(int o, int input, int output)
+{
+    if (NARROW == 1) return int((uint(o) * uint(input)) / uint(output));
+    return int((int64_t(o) * input) / output);
+}
+int adaptiveEnd(int o, int input, int output)
+{
+    if (NARROW == 1) return int((uint(o + 1) * uint(input) + uint(output) - 1) / uint(output));
+    return int((int64_t(o + 1) * input + output - 1) / output);
+}
+
+// floor(a * b / c) for the backward passes' window ranges, as adaptiveStart
+int mulDiv(int a, int b, int c)
+{
+    if (NARROW == 1) return int((uint(a) * uint(b)) / uint(c));
+    return int((int64_t(a) * b) / c);
+}
+
+// ceil(a * b / c)
+int mulDivCeil(int a, int b, int c)
+{
+    if (NARROW == 1) return int((uint(a) * uint(b) + uint(c) - 1) / uint(c));
+    return int((int64_t(a) * b + c - 1) / c);
+}
+
+// idx as (plane, position within a size[0] x size[1] x size[2] plane, and that position's coordinates)
+void splitIndex(uint64_t idx, int size[3], out int64_t plane, out int64_t position, out int c[3])
+{
+    if (NARROW == 1)
+    {
+        uint per_plane = uint(size[0]) * uint(size[1]) * uint(size[2]);
+        uint i = uint(idx);
+        uint p = i / per_plane;
+        uint r = i - p * per_plane;
+        uint row = r / uint(size[2]);
+        c[2] = int(r - row * uint(size[2]));
+        c[0] = int(row / uint(size[1]));
+        c[1] = int(row - uint(c[0]) * uint(size[1]));
+        plane = p;
+        position = r;
+        return;
+    }
+    int64_t per_plane = int64_t(size[0]) * size[1] * size[2];
+    plane = int64_t(idx) / per_plane;
+    position = int64_t(idx) % per_plane;
+    c[0] = int(position / (int64_t(size[1]) * size[2]));
+    c[1] = int((position / size[2]) % size[1]);
+    c[2] = int(position % size[2]);
+}
 
 // as the CPU's generate_intervals: alpha rounded to the input dtype
 int fractionalStart<T : ITorchVulkan>(int o, T sample, int input, int output, int kernel)
@@ -91,13 +142,9 @@ void maxWindow<T : ITorchVulkan>(uint64_t input, int64_t base, int lo[3], int hi
 
 void poolForward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry g)
 {
-    int64_t outputs = int64_t(g.out[0]) * g.out[1] * g.out[2];
-    int64_t plane = int64_t(idx) / outputs;
-    int64_t rest = int64_t(idx) % outputs;
+    int64_t plane, rest;
     int o[3];
-    o[0] = int(rest / (int64_t(g.out[1]) * g.out[2]));
-    o[1] = int((rest / g.out[2]) % g.out[1]);
-    o[2] = int(rest % g.out[2]);
+    splitIndex(idx, g.out, plane, rest, o);
 
     int64_t base = plane * int64_t(g.in[0]) * g.in[1] * g.in[2];
 
@@ -188,13 +235,9 @@ void poolForward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry
 // summed in output order, as the CPU's loop
 void poolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry g)
 {
-    int64_t inputs = int64_t(g.in[0]) * g.in[1] * g.in[2];
-    int64_t plane = int64_t(idx) / inputs;
-    int64_t rest = int64_t(idx) % inputs;
+    int64_t plane, rest;
     int i[3];
-    i[0] = int(rest / (int64_t(g.in[1]) * g.in[2]));
-    i[1] = int((rest / g.in[2]) % g.in[1]);
-    i[2] = int(rest % g.in[2]);
+    splitIndex(idx, g.in, plane, rest, i);
 
     int64_t base = plane * int64_t(g.out[0]) * g.out[1] * g.out[2];
 
@@ -210,8 +253,8 @@ void poolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometr
         }
         else
         {
-            lo[a] = max(0, int((int64_t(i[a]) * g.out[a]) / g.in[a]) - 1);
-            hi[a] = min(g.out[a], int((int64_t(i[a] + 1) * g.out[a] + g.in[a] - 1) / g.in[a]) + 1);
+            lo[a] = max(0, mulDiv(i[a], g.out[a], g.in[a]) - 1);
+            hi[a] = min(g.out[a], mulDivCeil(i[a] + 1, g.out[a], g.in[a]) + 1);
         }
     }
 
@@ -272,13 +315,9 @@ void poolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometr
 // gathered from the windows that can hold the input, in output order as the CPU's scatter loop
 void maxPoolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry g)
 {
-    int64_t inputs = int64_t(g.in[0]) * g.in[1] * g.in[2];
-    int64_t plane = int64_t(idx) / inputs;
-    int64_t position = int64_t(idx) % inputs;
+    int64_t plane, position;
     int i[3];
-    i[0] = int(position / (int64_t(g.in[1]) * g.in[2]));
-    i[1] = int((position / g.in[2]) % g.in[1]);
-    i[2] = int(position % g.in[2]);
+    splitIndex(idx, g.in, plane, position, i);
 
     int64_t base = plane * int64_t(g.out[0]) * g.out[1] * g.out[2];
 
@@ -294,8 +333,8 @@ void maxPoolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geom
         }
         else
         {
-            lo[a] = max(0, int((int64_t(i[a]) * g.out[a]) / g.in[a]) - 1);
-            hi[a] = min(g.out[a], int((int64_t(i[a] + 1) * g.out[a] + g.in[a] - 1) / g.in[a]) + 1);
+            lo[a] = max(0, mulDiv(i[a], g.out[a], g.in[a]) - 1);
+            hi[a] = min(g.out[a], mulDivCeil(i[a] + 1, g.out[a], g.in[a]) + 1);
         }
     }
 

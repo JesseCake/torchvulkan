@@ -71,15 +71,21 @@ at::Tensor dispatch_reduce_shader(
     // a strided reduced dim (a column sum, such as a bias gradient): the subgroup kernel's lanes would each read their
     // own cache line, so the plain kernel takes it with neighbouring outputs on neighbouring threads
     bool columns = self.stride(dim) != 1 && numel_out > 1;
+    // a row shorter than the default subgroup runs on the narrowest one the device offers; the subgroup kernel still
+    // wins with a quarter of its lanes idle, since its lanes read a row together while the plain kernel's threads each
+    // walk their own row (a pooled 7 x 7 plane: 49-element rows, 7x faster on 32 lanes than on the plain kernel), but
+    // its one-row workgroups cost more than the plain kernel's walk over rows of 16 or so
+    uint32_t subgroup = device->default_subgroup_size;
+    if (reduce_size < static_cast<int64_t>(subgroup) && device->min_subgroup_size > 0) subgroup = std::min(subgroup, device->min_subgroup_size);
     bool use_subgroup =
         has_subgroup && !columns &&
         device->support_subgroup_arithmetic &&
-        device->default_subgroup_size > 0 &&
+        subgroup > 0 &&
         dtype_supported_subgroup &&
-        reduce_size >= static_cast<int64_t>(device->default_subgroup_size) &&
+        4 * reduce_size >= 3 * static_cast<int64_t>(subgroup) &&
         numel_out <= static_cast<uint64_t>(device->properties.limits.maxComputeWorkGroupCount[0]);
 
-    uint32_t workgroupSizeX = use_subgroup ? device->default_subgroup_size : get_dtype_workgroup_size(stype, 1, device);
+    uint32_t workgroupSizeX = use_subgroup ? subgroup : get_dtype_workgroup_size(stype, 1, device);
 
     static constexpr uint64_t TARGET_ITEMS = 1u << 14;
     static constexpr uint64_t MIN_CHUNK = 1024;
@@ -125,7 +131,7 @@ at::Tensor dispatch_reduce_shader(
     uint64_t work_items = numel_out * split;
     uint32_t groupX = use_subgroup ? static_cast<uint32_t>(work_items) : get_group_count(work_items, workgroupSizeX);
 
-    dispatch_kernel(device, ShaderKey{kernel, stype}, device->default_subgroup_size, spec, push, io, groupX);
+    dispatch_kernel(device, ShaderKey{kernel, stype}, use_subgroup ? subgroup : device->default_subgroup_size, spec, push, io, groupX);
 
     if (split > 1) {
         at::Tensor folded = dispatch_reduce_shader(partial, 1, false, operation, empty_value, has_subgroup);
