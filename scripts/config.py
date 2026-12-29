@@ -289,6 +289,9 @@ KERNELS = [
     Kernel('matmul_dot2', 'ops/matmul_simd.slang', [
         Entry('matmul_dot2_main', [F16]),
     ]),
+    Kernel('matmul_tiled', 'ops/matmul_tiled.slang', [
+        Entry('matmul_tiled_main', [F32]),
+    ]),
     Kernel('matmul_dot2_plain', 'ops/matmul_simd.slang', [
         Entry('matmul_dot2_plain_main', [F16]),
     ]),

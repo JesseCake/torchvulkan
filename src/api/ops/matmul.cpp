@@ -6,7 +6,10 @@
 #include <ATen/ops/baddbmm_meta.h>
 #include <c10/core/MemoryFormat.h>
 #include <ATen/native/Resize.h>
+#include <chrono>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <numeric>
 #include "vulkan/memory.h"
 #include "vulkan/vulkan_context.h"
@@ -238,6 +241,116 @@ bool matmul_dot2_vec_loads(const MatmulOperands& ops, int64_t b0)
     return vec_a && vec_b;
 }
 
+// matmul_tiled.slang: float32, 128 x 128 tiles of 8 x 16 threads, K tiles of 16, every load 4 floats wide
+const uint32_t MATMUL_TILED_TILE = 128;
+const uint32_t MATMUL_TILED_K = 16;
+
+// an operand of the tiled kernel, [batch, rows, cols]: contiguous along one of its matrix dims, which is a multiple of
+// 4 elements, with its other strides multiples of 4 and a 16-byte aligned base, so its loads are whole 16-byte vectors
+bool matmul_tiled_operand_ok(const at::Tensor& t, int64_t b0, int64_t batch)
+{
+    bool cols_contiguous = t.stride(2) == 1;
+    bool rows_contiguous = !cols_contiguous && t.stride(1) == 1;
+    if (!cols_contiguous && !rows_contiguous) return false;
+    int64_t inner = cols_contiguous ? t.size(2) : t.size(1);
+    int64_t outer_stride = cols_contiguous ? t.stride(1) : t.stride(2);
+    if (inner % 4 != 0 || outer_stride % 4 != 0 || (batch > 1 && t.stride(0) % 4 != 0)) return false;
+    return (get_tensor_address(t) + batch_offset(t, b0)) % 16 == 0;
+}
+
+// whether the tiled kernel takes these operands; `other` may be a K-major B's N-major copy
+bool matmul_tiled_fits(DeviceContext* device, c10::ScalarType dtype, const at::Tensor& self, const at::Tensor& other, int64_t B)
+{
+    if (dtype != at::kFloat || !can_dispatch(device, torchvulkan::Kernel::MATMUL_TILED, dtype)) return false;
+    const auto& limits = device->properties.limits;
+    if (8 * 16 > limits.maxComputeWorkGroupInvocations || 2 * 16 * (128 + 4) * 4 > limits.maxComputeSharedMemorySize) return false;
+    return matmul_tiled_operand_ok(self, 0, B) && matmul_tiled_operand_ok(other, 0, B);
+}
+
+// the tuners' tiled parameter: 0 the SIMD or dot2 kernel, 1 the tiled kernel, 2 the tiled kernel on an N-major copy
+// of a K-major B (F.linear's weight), which it loads without transposing
+std::vector<uint32_t> matmul_tiled_options(DeviceContext* device, c10::ScalarType dtype, const MatmulOperands& ops, int64_t B)
+{
+    std::vector<uint32_t> options{0};
+    if (matmul_tiled_fits(device, dtype, ops.self_b, ops.other_b, B)) options.push_back(1);
+    if (ops.other_b.stride(1) == 1 && ops.other_b.stride(2) != 1 && ops.other_b.size(2) % 4 == 0 &&
+        matmul_tiled_fits(device, dtype, ops.self_b, at::empty({1, 4, 4}, ops.other_b.options()), 1))
+        options.push_back(2);
+    return options;
+}
+
+// B as [batch, K, N] contiguous along N
+at::Tensor n_major_copy(const at::Tensor& b) { return b.transpose(1, 2).contiguous().transpose(1, 2); }
+
+// wall time of `work` for this key, timed once: the tuner adds it to a config's kernel time (as attention's merge_ns)
+double timed_once_ns(DeviceContext* device, const std::vector<int64_t>& key, const std::function<void()>& work)
+{
+    static std::mutex mutex;
+    static std::map<std::vector<int64_t>, double> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    work();
+    device->flush();
+    const int runs = 3;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < runs; i++) work();
+    device->flush();
+    const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / runs;
+    return cache.emplace(key, ns).first->second;
+}
+
+TuneDispatch matmul_tiled_dispatch(
+    const MatmulOperands& ops,
+    const at::Tensor& other,
+    const at::Tensor& out,
+    const at::Tensor& partial,
+    uint32_t has_bias,
+    MatmulActivation activation,
+    const at::Scalar& alpha,
+    const at::Scalar& beta,
+    uint32_t split,
+    int64_t b0,
+    int64_t batch)
+{
+    uint32_t M = static_cast<uint32_t>(out.size(1));
+    uint32_t N = static_cast<uint32_t>(out.size(2));
+    uint32_t K = static_cast<uint32_t>(ops.self_b.size(2));
+    std::array<uint32_t, 4> strides_a = strides_of(ops.self_b), strides_b = strides_of(other);
+    at::Tensor bias = has_bias ? ops.bias_b : at::Tensor();
+    uint32_t k_split = static_cast<uint32_t>(ceil_div(ceil_div(K, split), MATMUL_TILED_K) * MATMUL_TILED_K);
+    DeviceContext* device = get_device_context(out);
+    Bindings io;
+    kernels::MatmulTiled::Spec spec{
+        .IS_ALIGNED = 0, // the epilogue reads the bias and writes the output through their strides
+        .HAS_BIAS = has_bias,
+        .ACTIVATION = activation,
+        .B_KMAJOR = static_cast<uint32_t>(strides_b[2] != 1),
+        .TILED_A_MMAJOR = static_cast<uint32_t>(strides_a[2] != 1),
+        .SPLIT_K = split,
+    };
+    kernels::MatmulTiled::Push push{
+        .tensor_a = io.read(ops.self_b, batch_offset(ops.self_b, b0)),
+        .tensor_b = io.read(other, batch_offset(other, b0)),
+        .tensor_out = split > 1 ? 0 : io.write(out, batch_offset(out, b0)),
+        .tensor_bias = io.read(bias, has_bias ? batch_offset(bias, b0) : 0),
+        .tensor_partial = split > 1 ? io.write(partial, static_cast<uint64_t>(b0) * split * M * N * 4) : 0,
+        .strides_A = strides_a,
+        .strides_B = strides_b,
+        .strides_C = strides_of(out),
+        .strides_bias = strides_of(bias),
+        .M = M,
+        .N = N,
+        .K = K,
+        .k_split = k_split,
+        .alpha = static_cast<float>(alpha.toDouble()),
+        .beta = static_cast<float>(beta.toDouble()),
+    };
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_TILED, at::kFloat}, device->default_subgroup_size, spec, push, io,
+        static_cast<uint32_t>(ceil_div(N, MATMUL_TILED_TILE)), static_cast<uint32_t>(ceil_div(M, MATMUL_TILED_TILE)),
+        static_cast<uint32_t>(batch * split));
+}
+
 // the cooperative-matrix tuner times this too: emulated cooperative matrices can lose to it by far
 TuneDispatch matmul_simd_dispatch(
     const MatmulOperands& ops,
@@ -388,7 +501,25 @@ at::Tensor dispatch_matmul_simd_shader(
     TORCH_CHECK(ceil_div(N, MATMUL_TILE_N) <= limits.maxComputeWorkGroupCount[0],
         "torchvulkan [ERROR]: matmul with N = ", N, " needs more column tiles than the device allows.");
 
+    const int64_t max_z = limits.maxComputeWorkGroupCount[2];
+    // the tiled kernel's split of K writes float32 partial sums the host adds up: only for a plain product
+    bool plain = !has_bias && activation == MatmulActivation::NONE && alpha.toDouble() == 1.0;
+    // an N-major copy of a K-major B, made once for the tuner's probes and the chosen config's run
+    at::Tensor other_n_major;
+    auto tiled_other = [&](uint32_t tiled) -> const at::Tensor& {
+        if (tiled != 2) return ops.other_b;
+        if (!other_n_major.defined()) other_n_major = n_major_copy(ops.other_b);
+        return other_n_major;
+    };
+    auto partial_for = [&](uint32_t split, int64_t batch) {
+        return split > 1 ? at::empty({batch, static_cast<int64_t>(split), M, N}, out.options().dtype(at::kFloat)) : at::Tensor();
+    };
+
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
+        if (config["tiled"] != 0) {
+            return matmul_tiled_dispatch(ops, tiled_other(config["tiled"]), out, partial_for(config["split"], batch), has_bias, activation, alpha, beta,
+                config["split"], b0, batch);
+        }
         return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config["tile_m"], config["subgroup"], config["dot2"], b0, batch);
     };
 
@@ -398,9 +529,32 @@ at::Tensor dispatch_matmul_simd_shader(
             {"tile_m", {128, 64}},
             {"subgroup", subgroup_size_options(device)},
             {"dot2", matmul_dot2_options(device, result_dtype)},
+            {"tiled", matmul_tiled_options(device, result_dtype, ops, B)},
+            {"split", {1, 2, 4, 8}},
         };
-        space.valid = [&](const TuneConfig& config) { return matmul_simd_fits(device, compute_type, config["tile_m"], config["subgroup"], M, N); };
+        space.valid = [&](const TuneConfig& config) {
+            if (config["tiled"] == 0) return config["split"] == 1 && matmul_simd_fits(device, compute_type, config["tile_m"], config["subgroup"], M, N);
+            // the tiled kernel has one tile shape and no dot2 form; a split needs a plain product, K to split, and its z slices
+            if (config["tile_m"] != 128 || config["dot2"] != 0 || config["subgroup"] != subgroup_size_options(device)[0]) return false;
+            uint32_t split = config["split"];
+            return split == 1 || (plain && K >= split * 4 * MATMUL_TILED_K && std::min(max_z, B) * split <= max_z);
+        };
         return space;
+    };
+
+    // what a config costs outside its dispatch: the N-major copy of B, and adding up a split's partial sums
+    auto with_extra = [&](const TuneConfig& config, TuneDispatch d) {
+        uint32_t tiled = config["tiled"], split = config["split"];
+        if (tiled == 2) {
+            d.extra_ns += timed_once_ns(device, {reinterpret_cast<int64_t>(device), 1, B, K, N, ops.other_b.stride(0), ops.other_b.stride(2)},
+                [&]() { (void)n_major_copy(ops.other_b); });
+        }
+        if (split > 1) {
+            int64_t batch = std::min(max_z / split, B);
+            d.extra_ns += timed_once_ns(device, {reinterpret_cast<int64_t>(device), 2, batch, split, M, N},
+                [&]() { (void)partial_for(split, batch).sum(1); });
+        }
+        return d;
     };
 
     const int64_t max_batch = limits.maxComputeWorkGroupCount[2];
@@ -408,16 +562,28 @@ at::Tensor dispatch_matmul_simd_shader(
     bool dot2_unaligned = matmul_dot2_kind(device, result_dtype) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
     TuneKey problem = matmul_tune_key(ops, M, N, K, B).add("dot2_unaligned", dot2_unaligned);
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype}, problem, make_space,
-        [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); });
+        [&](const TuneConfig& c) { return with_extra(c, make_dispatch(c, 0, std::min(max_batch / c["split"], B))); });
     if (config.empty()) {
         TORCHVULKAN_FALLBACK("no ", result_dtype, " matmul tile fits in the device's ", max_shared_memory, " bytes of shared memory. Falling back to CPU.");
         return cpu_fallback();
     }
 
-    // the batch is the grid's z dimension, so it goes in chunks of the device's limit
-    for (int64_t b0 = 0; b0 < B; b0 += max_batch)
+    // the batch is the grid's z dimension, so it goes in chunks of the device's limit (over the split's slices)
+    const uint32_t split = config["split"];
+    const int64_t chunk = max_batch / split;
+    if (config["tiled"] != 0 && split > 1) {
+        for (int64_t b0 = 0; b0 < B; b0 += chunk) {
+            int64_t batch = std::min(chunk, B - b0);
+            at::Tensor partial = partial_for(split, batch);
+            dispatch_tuned_shader(device, matmul_tiled_dispatch(ops, tiled_other(config["tiled"]), out, partial, has_bias, activation, alpha, beta,
+                split, b0, batch));
+            out.narrow(0, b0, batch).copy_(partial.sum(1));
+        }
+        return finish_matmul_output(out, shape);
+    }
+    for (int64_t b0 = 0; b0 < B; b0 += chunk)
     {
-        dispatch_tuned_shader(device, make_dispatch(config, b0, std::min(max_batch, B - b0)));
+        dispatch_tuned_shader(device, make_dispatch(config, b0, std::min(chunk, B - b0)));
     }
 
     return finish_matmul_output(out, shape);
@@ -556,6 +722,7 @@ at::Tensor dispatch_matmul_coop_shader(
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
         if (!is_coop(config)) {
             return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config["simd_tile_m"], config["subgroup"], config["simd_dot2"], b0, batch);
+            // (the tiled kernel is offered by dispatch_matmul_simd_shader's tuner, on devices without cooperative matrices)
         }
         CoopTiling t = coop_tiling(config, config["block"], config["shared"]);
 
