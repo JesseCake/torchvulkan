@@ -202,3 +202,217 @@ void matmul_tiled_main<T : ITorchVulkan>( // built for float32 only; T matches t
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// float16 with packed half-precision math (v_pk_fma_f16: two multiply-adds per lane per instruction), for devices
+// without cooperative matrices or a mixed-precision dot product. The same 128 x 128 tiles and threads; K tiles of 32,
+// staged as half pairs: a K row of hA holds words (row 2i, row 2i + 1), of hB words (col 2j, col 2j + 1). Products and
+// TH_FLUSH-term partial sums are rounded to half; every TH_FLUSH k steps the partial sums are added to float32
+// accumulators, so a long K keeps float32 accumulation. The host offers this kernel only when the caller allows
+// reduced-precision float16 matmuls.
+//
+// Loads are 16 bytes (8 halves): each operand's contiguous dim and other strides are multiples of 8 elements.
+
+[[vk::constant_id(14)]] const uint TILED_PREFETCH = 1;
+
+static const uint TH_K = 32;
+static const uint TH_ROW = 64 + 4; // words (half pairs) per K row of hA and hB
+static const uint TH_ITEMS = TT_M * TH_K / 8 / TT_THREADS; // 8-half loads per thread per operand (4)
+static const uint TH_FLUSH = 16;
+
+static groupshared uint4 hA[TH_K * TH_ROW / 4];
+static groupshared uint4 hB[TH_K * TH_ROW / 4];
+
+uint4 load8h(uint64_t base, uint element) { return loadAligned<16>((uint4*)(base + uint64_t(element) * 2)); }
+
+// K-contiguous: item i (of half as many) covers rows 2 (i / 4), + 1 of the tile, k 8 * (i % 4) .. +8, so a stash can
+// pair the two rows' halves into words. MN-contiguous: item i is K row i / 16, columns 8 * (i % 16) .. +8.
+struct OperandH
+{
+    uint64_t base;
+    uint along;
+    uint first;
+    uint limit;
+    bool k_contiguous;
+    uint4 r[TH_ITEMS];
+
+    [mutating] void fetch(uint t, uint k0, uint K)
+    {
+        if (k_contiguous)
+        {
+            [unroll] for (uint p = 0; p < TH_ITEMS / 2; p++)
+            {
+                uint item = t + p * TT_THREADS;
+                uint row = first + 2 * (item / 4), k = k0 + 8 * (item % 4);
+                [unroll] for (uint w = 0; w < 2; w++)
+                {
+                    bool inside = row + w < limit && k < K;
+                    uint4 v = load8h(base, inside ? (row + w) * along + k : 0);
+                    r[2 * p + w] = inside ? v : uint4(0);
+                }
+            }
+        }
+        else
+        {
+            [unroll] for (uint p = 0; p < TH_ITEMS; p++)
+            {
+                uint item = t + p * TT_THREADS;
+                uint k = k0 + item / 16, mn = first + 8 * (item % 16);
+                bool inside = mn < limit && k < K;
+                uint4 v = load8h(base, inside ? k * along + mn : 0);
+                r[p] = inside ? v : uint4(0);
+            }
+        }
+    }
+
+    void stash(uint t, bool is_a)
+    {
+        if (k_contiguous)
+        {
+            [unroll] for (uint p = 0; p < TH_ITEMS / 2; p++)
+            {
+                uint item = t + p * TT_THREADS;
+                uint pair = item / 4, k = 8 * (item % 4);
+                [unroll] for (uint q = 0; q < 8; q++)
+                {
+                    uint x = r[2 * p][q / 2], y = r[2 * p + 1][q / 2];
+                    uint word = (q % 2 == 0) ? ((x & 0xffffu) | (y << 16)) : ((x >> 16) | (y & 0xffff0000u));
+                    uint w = (k + q) * TH_ROW + pair;
+                    if (is_a) hA[w / 4][w % 4] = word;
+                    else hB[w / 4][w % 4] = word;
+                }
+            }
+        }
+        else
+        {
+            [unroll] for (uint p = 0; p < TH_ITEMS; p++)
+            {
+                uint item = t + p * TT_THREADS;
+                uint at = (item / 16) * (TH_ROW / 4) + item % 16;
+                if (is_a) hA[at] = r[p];
+                else hB[at] = r[p];
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(8, 16, 1)]
+void matmul_tiled_half_main<T : ITorchVulkan>( // built for float16 only
+    uint3 li : SV_GroupThreadID,
+    uint3 wg : SV_GroupID,
+    uniform MatmulTiledPushConstants pcs) where T.Accum == float
+{
+    uint batch = wg.z / SPLIT_K;
+    uint split = wg.z % SPLIT_K;
+    uint m0 = wg.y * TT_M, n0 = wg.x * TT_N;
+    uint t = li.y * 8 + li.x;
+    uint k_begin = SPLIT_K > 1 ? split * pcs.k_split : 0;
+    uint k_end = SPLIT_K > 1 ? min(pcs.K, k_begin + pcs.k_split) : pcs.K;
+
+    OperandH a, b;
+    a.base = pcs.tensor_a + uint64_t(batch) * pcs.strides_A.batch * 2;
+    a.k_contiguous = TILED_A_MMAJOR == 0;
+    a.along = a.k_contiguous ? pcs.strides_A.row : pcs.strides_A.col;
+    a.first = m0;
+    a.limit = pcs.M;
+    b.base = pcs.tensor_b + uint64_t(batch) * pcs.strides_B.batch * 2;
+    b.k_contiguous = B_KMAJOR == 1;
+    b.along = b.k_contiguous ? pcs.strides_B.col : pcs.strides_B.row;
+    b.first = n0;
+    b.limit = pcs.N;
+
+    float acc[8][16];
+    [ForceUnroll] for (int i = 0; i < 8; i++) { [ForceUnroll] for (int j = 0; j < 16; j++) acc[i][j] = 0.0; }
+
+    uint a_base = li.y; // this thread's 8 rows: one uint4 (4 row pairs) of a K row of hA
+    uint b_base = li.x; // its 16 columns: uint4s b_base and b_base + 8 (8 column pairs) of a K row of hB
+
+    if (k_begin < k_end)
+    {
+        a.fetch(t, k_begin, k_end);
+        b.fetch(t, k_begin, k_end);
+        a.stash(t, true);
+        b.stash(t, false);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint k0 = k_begin; k0 < k_end; k0 += TH_K)
+    {
+        bool more = k0 + TH_K < k_end;
+        if (TILED_PREFETCH == 1 && more)
+        {
+            a.fetch(t, k0 + TH_K, k_end);
+            b.fetch(t, k0 + TH_K, k_end);
+        }
+
+        [loop] for (uint kf = 0; kf < TH_K; kf += TH_FLUSH)
+        {
+            half2 part[8][8];
+            [ForceUnroll] for (int i = 0; i < 8; i++) { [ForceUnroll] for (int j = 0; j < 8; j++) part[i][j] = half2(half(0.0)); }
+            [ForceUnroll] for (uint k = 0; k < TH_FLUSH; k++)
+            {
+                uint4 aw = hA[a_base + (kf + k) * (TH_ROW / 4)];
+                half2 bv[8];
+                [ForceUnroll] for (uint v = 0; v < 2; v++)
+                {
+                    uint4 bw = hB[b_base + (kf + k) * (TH_ROW / 4) + v * 8];
+                    [ForceUnroll] for (uint q = 0; q < 4; q++) bv[v * 4 + q] = bit_cast<half2>(bw[q]);
+                }
+                [ForceUnroll] for (uint i = 0; i < 4; i++)
+                {
+                    half2 av = bit_cast<half2>(aw[i]);
+                    [ForceUnroll] for (uint j = 0; j < 8; j++)
+                    {
+                        part[2 * i][j] = fma(bv[j], av.xx, part[2 * i][j]);
+                        part[2 * i + 1][j] = fma(bv[j], av.yy, part[2 * i + 1][j]);
+                    }
+                }
+            }
+            [ForceUnroll] for (int i = 0; i < 8; i++)
+            {
+                [ForceUnroll] for (int j = 0; j < 8; j++)
+                {
+                    acc[i][2 * j] += float(part[i][j].x);
+                    acc[i][2 * j + 1] += float(part[i][j].y);
+                }
+            }
+        }
+
+        if (more)
+        {
+            if (TILED_PREFETCH == 0)
+            {
+                a.fetch(t, k0 + TH_K, k_end);
+                b.fetch(t, k0 + TH_K, k_end);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            a.stash(t, true);
+            b.stash(t, false);
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    AccumMatrix<T> bias = AccumMatrix<T>(pcs.tensor_bias, pcs.strides_bias);
+    AccumMatrix<T> out = AccumMatrix<T>(pcs.tensor_out, pcs.strides_C);
+    [ForceUnroll] for (int i = 0; i < 8; i++)
+    {
+        uint row = m0 + li.y * 8 + i;
+        if (row >= pcs.M) continue;
+        [ForceUnroll] for (int j = 0; j < 16; j++)
+        {
+            // column j of this thread: pair j / 2 of its 8, which sit in uint4 (j / 8) of its two
+            uint col = n0 + 64 * (j / 8) + 8 * li.x + j % 8;
+            if (col >= pcs.N) continue;
+            if (SPLIT_K > 1)
+            {
+                uint64_t at = (uint64_t(wg.z) * pcs.M + row) * pcs.N + col;
+                ((float*)pcs.tensor_partial)[at] = acc[i][j];
+                continue;
+            }
+            float value = acc[i][j] * pcs.alpha;
+            if (HAS_BIAS == 1) value = value + bias.load(batch, row, col) * pcs.beta;
+            out.store(batch, row, col, Activation<float>.eval(value));
+        }
+    }
+}
