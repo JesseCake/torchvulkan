@@ -1277,20 +1277,6 @@ at::Tensor make_dep_token_vulkan(
     return at::empty({}, at::TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(pin_memory), memory_format);
 }
 
-void amp_foreach_non_finite_check_and_unscale_vulkan_(at::TensorList self, at::Tensor& found_inf, const at::Tensor& inv_scale)
-{
-    TORCH_CHECK(inv_scale.numel() == 1, "inv_scale must be a 1-element tensor.");
-    TORCH_CHECK(found_inf.numel() == 1, "found_inf must be a 1-element tensor.");
-    TORCH_CHECK(inv_scale.scalar_type() == at::kFloat, "inv_scale must be a float tensor.");
-    TORCH_CHECK(found_inf.scalar_type() == at::kFloat, "found_inf must be a float tensor.");
-    for (const at::Tensor& t : self) {
-        if (t.numel() == 0) continue;
-        at::Tensor nonfinite = at::logical_not(at::all(at::isfinite(t))).to(at::kFloat);
-        found_inf.copy_(at::maximum(found_inf, nonfinite.reshape(found_inf.sizes())));
-        t.mul_(inv_scale);
-    }
-}
-
 at::Tensor& amp_update_scale_vulkan_(
     at::Tensor& self,
     at::Tensor& growth_tracker,
@@ -1584,7 +1570,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("_assert_async.msg", &assert_async_msg_vulkan);
     m.impl("_functional_assert_async.msg", &functional_assert_async_msg_vulkan);
     m.impl("_make_dep_token", &make_dep_token_vulkan);
-    m.impl("_amp_foreach_non_finite_check_and_unscale_", &amp_foreach_non_finite_check_and_unscale_vulkan_);
     m.impl("_amp_update_scale_", &amp_update_scale_vulkan_);
     m.impl("glu_jvp", &glu_jvp_vulkan);
     m.impl("glu_backward_jvp", &glu_backward_jvp_vulkan);

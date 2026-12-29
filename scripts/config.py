@@ -292,6 +292,14 @@ KERNELS = [
     Kernel('matmul_dot2_plain', 'ops/matmul_simd.slang', [
         Entry('matmul_dot2_plain_main', [F16]),
     ]),
+    # one dispatch over a list of tensors: _amp_foreach_non_finite_check_and_unscale_ and the fused Adam ops. adam is its
+    # own kernel so only devices with shaderFloat64 see its float64 bias corrections
+    Kernel('multi_tensor_unscale', 'ops/multi_tensor.slang', [
+        Entry('multi_tensor_unscale_main', [F32, F16, BF16] + EMULATED_FLOATS),
+    ]),
+    Kernel('multi_tensor_adam', 'ops/multi_tensor.slang', [
+        Entry('multi_tensor_adam_main', [F32, F16, BF16] + EMULATED_FLOATS),
+    ]),
     Kernel('softmax', 'ops/softmax.slang', [
         Entry('softmax_main', [F32, F16, BF16] + EMULATED_FLOATS, ('vec',)),
     ]),
