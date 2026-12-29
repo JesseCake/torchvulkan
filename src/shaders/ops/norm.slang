@@ -12,6 +12,10 @@ import core.indexing;
 [[vk::constant_id(6)]] public const uint RMS = 0;
 [[vk::constant_id(7)]] public const uint STATS_ACCUM = 0;
 [[vk::constant_id(8)]] public const uint OUTPUTS = 0;
+// batch norm: slices each channel is split into, along the batch dim (1: one workgroup per channel). With more, the
+// statistics come from per-slice partial sums (modes 5 and 6) that every slice of the channel combines, and each
+// slice normalizes, or computes the input gradient of, its own range of the batch
+[[vk::constant_id(9)]] public const uint SPLIT = 1;
 
 public static const int NORM_SMEM_SIZE = 256;
 public static const uint PARAM_COLUMNS = 32;
@@ -29,6 +33,7 @@ public struct NormPushConstants
     public uint64_t running_var;
     public uint64_t grad_weight;
     public uint64_t grad_bias;
+    public uint64_t partial; // batch norm with SPLIT > 1: [channels][SPLIT][2] in the accumulation dtype
     public uint outer;
     public uint channels;
     public uint inner;
@@ -68,6 +73,178 @@ uint batchIndex(uint i, uint c, NormPushConstants pcs)
     i = min(i, count - 1);
     uint n = i / pcs.inner;
     return (n * pcs.channels + c) * pcs.inner + (i - n * pcs.inner);
+}
+
+// slice s of SPLIT covers batch rows [first, last) of a channel; within a row the channel's inner elements are contiguous
+void sliceRows(uint s, NormPushConstants pcs, out uint first, out uint last)
+{
+    first = uint((uint64_t(s) * pcs.outer) / SPLIT);
+    last = uint((uint64_t(s + 1) * pcs.outer) / SPLIT);
+}
+
+// mode 5: this slice's sums of d = x - K and d^2, shifted by K, the channel's first element (close enough to the mean
+// that the shifted variance loses little, and the same for every slice of the channel)
+void batchStats<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+{
+    typealias A = T.Accum;
+    uint c = group / SPLIT, s = group % SPLIT;
+    if (c >= pcs.channels) return;
+    A shift = T.load(pcs.x, uint64_t(c) * pcs.inner).toAccum();
+    uint first, last;
+    sliceRows(s, pcs, first, last);
+    A sum = A.ext_zero(), sq = A.ext_zero();
+    for (uint n = first; n < last; n++)
+    {
+        uint64_t base = (uint64_t(n) * pcs.channels + c) * pcs.inner;
+        for (uint j = lane; j < pcs.inner; j += WG_x)
+        {
+            A d = T.load(pcs.x, base + j).toAccum() - shift;
+            sum = sum + d;
+            sq = sq + d * d;
+        }
+    }
+    sum = blockSum<T>(sum, lane, smem);
+    sq = blockSum<T>(sq, lane, smem);
+    if (lane == 0)
+    {
+        A.store(pcs.partial, (c * SPLIT + s) * 2, sum);
+        A.store(pcs.partial, (c * SPLIT + s) * 2 + 1, sq);
+    }
+}
+
+// mode 6: this slice's sums of dy and dy * (x - mean)
+void batchGradStats<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+{
+    typealias A = T.Accum;
+    uint c = group / SPLIT, s = group % SPLIT;
+    if (c >= pcs.channels) return;
+    A mean = TRAINING == 1 ? loadStat<T>(pcs.mean, c) : T.load(pcs.running_mean, c).toAccum();
+    uint first, last;
+    sliceRows(s, pcs, first, last);
+    A sum_dy = A.ext_zero(), sum_dy_xmu = A.ext_zero();
+    for (uint n = first; n < last; n++)
+    {
+        uint64_t base = (uint64_t(n) * pcs.channels + c) * pcs.inner;
+        for (uint j = lane; j < pcs.inner; j += WG_x)
+        {
+            A g = T.load(pcs.dy, base + j).toAccum();
+            sum_dy = sum_dy + g;
+            sum_dy_xmu = sum_dy_xmu + g * (T.load(pcs.x, base + j).toAccum() - mean);
+        }
+    }
+    sum_dy = blockSum<T>(sum_dy, lane, smem);
+    sum_dy_xmu = blockSum<T>(sum_dy_xmu, lane, smem);
+    if (lane == 0)
+    {
+        A.store(pcs.partial, (c * SPLIT + s) * 2, sum_dy);
+        A.store(pcs.partial, (c * SPLIT + s) * 2 + 1, sum_dy_xmu);
+    }
+}
+
+// a channel's two partial sums over its slices, in slice order
+void combinePartials<T : ITorchVulkan>(uint c, NormPushConstants pcs, out T.Accum a, out T.Accum b)
+{
+    a = T.Accum.ext_zero();
+    b = T.Accum.ext_zero();
+    for (uint s = 0; s < SPLIT; s++)
+    {
+        a = a + T.Accum.load(pcs.partial, (c * SPLIT + s) * 2);
+        b = b + T.Accum.load(pcs.partial, (c * SPLIT + s) * 2 + 1);
+    }
+}
+
+// mode 0 with SPLIT > 1
+void batchForwardSplit<T : ITorchVulkan>(uint group, uint lane, NormPushConstants pcs)
+{
+    typealias A = T.Accum;
+    uint c = group / SPLIT, s = group % SPLIT;
+    if (c >= pcs.channels) return;
+    A eps = A.castFromF32(pcs.eps);
+    A mean, invstd;
+    if (TRAINING == 1)
+    {
+        A n = A.castFromU64(uint64_t(pcs.outer) * pcs.inner);
+        A sum, sq;
+        combinePartials<T>(c, pcs, sum, sq);
+        A shifted_mean = sum / n;
+        mean = T.load(pcs.x, uint64_t(c) * pcs.inner).toAccum() + shifted_mean;
+        A var = max(sq / n - shifted_mean * shifted_mean, A.ext_zero());
+        invstd = A.ext_rsqrt(var + eps);
+        if (s == 0 && lane == 0)
+        {
+            storeStat<T>(pcs.mean, c, mean);
+            storeStat<T>(pcs.rstd, c, invstd);
+            if (UPDATE_RUNNING == 1)
+            {
+                A m = A.castFromF32(pcs.momentum);
+                A keep = A.ext_one() - m;
+                A unbiased = var * n / (n - A.ext_one());
+                T.store(pcs.running_mean, c, T.fromAccum(keep * T.load(pcs.running_mean, c).toAccum() + m * mean));
+                T.store(pcs.running_var, c, T.fromAccum(keep * T.load(pcs.running_var, c).toAccum() + m * unbiased));
+            }
+        }
+    }
+    else
+    {
+        mean = T.load(pcs.running_mean, c).toAccum();
+        invstd = A.ext_rsqrt(T.load(pcs.running_var, c).toAccum() + eps);
+    }
+    A scale = invstd;
+    if (HAS_WEIGHT == 1) scale = scale * T.load(pcs.weight, c).toAccum();
+    A shift = A.ext_zero();
+    if (HAS_BIAS == 1) shift = T.load(pcs.bias, c).toAccum();
+    uint first, last;
+    sliceRows(s, pcs, first, last);
+    for (uint n = first; n < last; n++)
+    {
+        uint64_t base = (uint64_t(n) * pcs.channels + c) * pcs.inner;
+        for (uint j = lane; j < pcs.inner; j += WG_x)
+            T.store(pcs.y, base + j, T.fromAccum((T.load(pcs.x, base + j).toAccum() - mean) * scale + shift));
+    }
+}
+
+// mode 1 with SPLIT > 1
+void batchBackwardSplit<T : ITorchVulkan>(uint group, uint lane, NormPushConstants pcs)
+{
+    typealias A = T.Accum;
+    uint c = group / SPLIT, s = group % SPLIT;
+    if (c >= pcs.channels) return;
+    A n = A.castFromU64(uint64_t(pcs.outer) * pcs.inner);
+    A mean, invstd;
+    if (TRAINING == 1)
+    {
+        mean = loadStat<T>(pcs.mean, c);
+        invstd = loadStat<T>(pcs.rstd, c);
+    }
+    else
+    {
+        mean = T.load(pcs.running_mean, c).toAccum();
+        invstd = A.ext_rsqrt(T.load(pcs.running_var, c).toAccum() + A.castFromF32(pcs.eps));
+    }
+    A sum_dy = A.ext_zero(), sum_dy_xmu = A.ext_zero();
+    if (TRAINING == 1 || (OUTPUTS & 6) != 0) combinePartials<T>(c, pcs, sum_dy, sum_dy_xmu);
+    if (s == 0 && lane == 0)
+    {
+        if ((OUTPUTS & 2) != 0) T.store(pcs.grad_weight, c, T.fromAccum(sum_dy_xmu * invstd));
+        if ((OUTPUTS & 4) != 0) T.store(pcs.grad_bias, c, T.fromAccum(sum_dy));
+    }
+    if ((OUTPUTS & 1) == 0) return;
+    A scale = invstd;
+    if (HAS_WEIGHT == 1) scale = scale * T.load(pcs.weight, c).toAccum();
+    A mean_dy = sum_dy / n;
+    A proj = sum_dy_xmu / n * invstd * invstd;
+    uint first, last;
+    sliceRows(s, pcs, first, last);
+    for (uint row = first; row < last; row++)
+    {
+        uint64_t base = (uint64_t(row) * pcs.channels + c) * pcs.inner;
+        for (uint j = lane; j < pcs.inner; j += WG_x)
+        {
+            A g = T.load(pcs.dy, base + j).toAccum();
+            if (TRAINING == 1) g = g - mean_dy - (T.load(pcs.x, base + j).toAccum() - mean) * proj;
+            T.store(pcs.y, base + j, T.fromAccum(g * scale));
+        }
+    }
 }
 
 void batchForward<T : ITorchVulkan>(uint c, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
@@ -307,8 +484,10 @@ public void dispatchNorm<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum 
 {
     switch (MODE)
     {
-    case 0: batchForward<T>(group, lane, smem, pcs); break;
-    case 1: batchBackward<T>(group, lane, smem, pcs); break;
+    case 0: if (SPLIT > 1) batchForwardSplit<T>(group, lane, pcs); else batchForward<T>(group, lane, smem, pcs); break;
+    case 1: if (SPLIT > 1) batchBackwardSplit<T>(group, lane, pcs); else batchBackward<T>(group, lane, smem, pcs); break;
+    case 5: batchStats<T>(group, lane, smem, pcs); break;
+    case 6: batchGradStats<T>(group, lane, smem, pcs); break;
     case 2: rowForward<T>(group, lane, smem, pcs); break;
     case 3: rowBackwardInput<T>(group, lane, smem, pcs); break;
     case 4: rowBackwardParams<T>(group, lane, smem, pcs); break;

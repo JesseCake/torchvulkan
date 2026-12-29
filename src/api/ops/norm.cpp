@@ -1,4 +1,5 @@
 #include <torch/extension.h>
+#include <ATen/OpMathType.h>
 #include <c10/util/accumulate.h>
 #include <limits>
 #include <optional>
@@ -16,7 +17,9 @@ enum class NormMode : uint32_t {
     BATCH_BACKWARD = 1,
     ROW_FORWARD = 2,
     ROW_BACKWARD_INPUT = 3,
-    ROW_BACKWARD_PARAMS = 4
+    ROW_BACKWARD_PARAMS = 4,
+    BATCH_STATS = 5,
+    BATCH_GRAD_STATS = 6
 };
 
 const uint32_t NORM_PARAM_COLUMNS = 32; // PARAM_COLUMNS in norm.slang
@@ -43,6 +46,8 @@ struct NormArgs {
     bool rms = false;
     bool stats_accum = false;
     uint32_t outputs = 0; // bit 0 grad_input, bit 1 grad_weight, bit 2 grad_bias
+    uint32_t split = 1;   // batch norm: slices per channel (norm.slang's SPLIT)
+    at::Tensor partial;   // and their partial sums, [channels][split][2]
 };
 
 uint32_t norm_workgroup_size(const DeviceContext* device)
@@ -70,6 +75,7 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
         .RMS = a.rms,
         .STATS_ACCUM = a.stats_accum,
         .OUTPUTS = a.outputs,
+        .SPLIT = a.split,
     };
     Bindings io;
     kernels::Norm::Push push{
@@ -84,6 +90,7 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
         .running_var = a.update_running ? io.write(a.running_var) : io.read(a.running_var),
         .grad_weight = io.write(a.grad_weight),
         .grad_bias = io.write(a.grad_bias),
+        .partial = (mode == NormMode::BATCH_STATS || mode == NormMode::BATCH_GRAD_STATS) ? io.write(a.partial) : io.read(a.partial),
         .outer = a.outer,
         .channels = a.channels,
         .inner = a.inner,
@@ -91,6 +98,23 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
         .momentum = static_cast<float>(a.momentum),
     };
     dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::NORM, a.x.scalar_type()}, device->default_subgroup_size, spec, push, io, groups);
+}
+
+// one workgroup per channel leaves most of the GPU idle when channels are few and each holds much data (64 channels of
+// 32 x 112 x 112): slices along the batch, about 2048 workgroups in all, read rows of `inner` contiguous elements,
+// which need to be long enough to keep a workgroup's lanes busy
+uint32_t batch_norm_split(const NormArgs& a)
+{
+    if (a.inner < 64 || a.outer < 2) return 1;
+    const uint64_t target_groups = 2048;
+    uint64_t split = (target_groups + a.channels - 1) / a.channels;
+    return static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(split, a.outer)));
+}
+
+void prepare_batch_norm_split(NormArgs& a, at::ScalarType dtype)
+{
+    a.split = batch_norm_split(a);
+    if (a.split > 1) a.partial = at::empty({a.channels, a.split, 2}, a.x.options().dtype(at::toOpMathType(dtype)));
 }
 
 bool can_use_norm_shader(const at::Tensor& input)
@@ -335,7 +359,9 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::batch
         args.mean = at::empty({c}, input.options());
         args.rstd = at::empty({c}, input.options());
     }
-    dispatch_norm_shader(NormMode::BATCH_FORWARD, args, args.channels);
+    prepare_batch_norm_split(args, dtype);
+    if (args.split > 1 && training) dispatch_norm_shader(NormMode::BATCH_STATS, args, args.channels * args.split);
+    dispatch_norm_shader(NormMode::BATCH_FORWARD, args, args.channels * args.split);
 
     if (args.update_running) {
         if (!args.running_mean.is_same(running_mean)) const_cast<at::Tensor&>(running_mean).copy_(args.running_mean);
@@ -389,7 +415,9 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::batch
     if (output_mask[1]) args.grad_weight = at::empty({c}, input.options());
     if (output_mask[2]) args.grad_bias = at::empty({c}, input.options());
     if (args.outputs == 0) return std::make_tuple(at::Tensor(), at::Tensor(), at::Tensor());
-    dispatch_norm_shader(NormMode::BATCH_BACKWARD, args, args.channels);
+    prepare_batch_norm_split(args, dtype);
+    if (args.split > 1 && (train || (args.outputs & 6) != 0)) dispatch_norm_shader(NormMode::BATCH_GRAD_STATS, args, args.channels * args.split);
+    dispatch_norm_shader(NormMode::BATCH_BACKWARD, args, args.channels * args.split);
 
     at::ScalarType param_dtype = weight.defined() ? weight.scalar_type() : dtype;
     at::Tensor grad_weight = output_mask[1] ? args.grad_weight.to(param_dtype) : at::Tensor();
