@@ -530,17 +530,22 @@ at::Tensor count_nonzero_along(const at::Tensor& self, at::OptionalIntArrayRef d
     return sum_dim_vulkan(nonzero_mask(self), dim, keepdim, at::kLong);
 }
 
-// the functional forms are torch's, which call these through the out= variants
-at::Tensor any_dim_vulkan(const at::Tensor& self, int64_t dim, bool keepdim) { return at::gt(count_nonzero_along(self, at::IntArrayRef{dim}, keepdim), 0); }
+// any and all only ask whether a count of 0/1 flags is zero, which a float32 sum answers exactly at any size (a sum of
+// non-negative values is zero only when each is, and it can't overflow): the float32 reductions read 4 bytes a flag,
+// with the subgroup kernel on contiguous rows, where an exact int64 count reads 8 with one thread per row
+at::Tensor flags_sum(const at::Tensor& flags, at::OptionalIntArrayRef dim, bool keepdim) { return sum_dim_vulkan(flags, dim, keepdim, at::kFloat); }
 
-at::Tensor any_all_vulkan(const at::Tensor& self) { return at::gt(count_nonzero_along(self, at::OptionalIntArrayRef(), false), 0); }
+// the functional forms are torch's, which call these through the out= variants
+at::Tensor any_dim_vulkan(const at::Tensor& self, int64_t dim, bool keepdim) { return at::gt(flags_sum(nonzero_mask(self), at::IntArrayRef{dim}, keepdim), 0); }
+
+at::Tensor any_all_vulkan(const at::Tensor& self) { return at::gt(flags_sum(nonzero_mask(self), at::OptionalIntArrayRef(), false), 0); }
 
 at::Tensor all_dim_vulkan(const at::Tensor& self, int64_t dim, bool keepdim)
 {
-    return at::eq(sum_dim_vulkan(at::logical_not(self), at::IntArrayRef{dim}, keepdim, at::kLong), 0);
+    return at::eq(flags_sum(at::logical_not(self), at::IntArrayRef{dim}, keepdim), 0);
 }
 
-at::Tensor all_all_vulkan(const at::Tensor& self) { return at::eq(sum_dim_vulkan(at::logical_not(self), at::OptionalIntArrayRef(), false, at::kLong), 0); }
+at::Tensor all_all_vulkan(const at::Tensor& self) { return at::eq(flags_sum(at::logical_not(self), at::OptionalIntArrayRef(), false), 0); }
 
 at::Tensor count_nonzero_vulkan(const at::Tensor& self, at::IntArrayRef dim)
 {

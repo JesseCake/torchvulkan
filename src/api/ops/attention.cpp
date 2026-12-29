@@ -884,6 +884,22 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> fused_backward(
     return std::make_tuple(grad_q, grad_k, grad_v);
 }
 
+// the dtype the fused kernels compute a call in: its own, or float32 for a float dtype the device emulates (the
+// kernels hold their elements in vectors, which an emulated type can't be). The inputs, a few MB per call, cost far
+// less to widen and the output to narrow than the math backend's separate passes over every score
+std::optional<at::ScalarType> attention_compute_dtype(DeviceContext* device, at::ScalarType dtype)
+{
+    if (!is_dtype_float(dtype)) return std::nullopt;
+    if (can_dispatch(device, torchvulkan::Kernel::ATTENTION_SIMD, dtype)) return dtype;
+    if (can_dispatch(device, torchvulkan::Kernel::ATTENTION_SIMD, at::kFloat)) return at::kFloat;
+    return std::nullopt;
+}
+
+at::Tensor as_compute(const at::Tensor& t, at::ScalarType dtype)
+{
+    return t.defined() && at::isFloatingType(t.scalar_type()) && t.scalar_type() != dtype ? t.to(dtype) : t;
+}
+
 int64_t fused_sdp_choice_vulkan(
     const at::Tensor& query,
     const at::Tensor& key,
@@ -900,7 +916,7 @@ int64_t fused_sdp_choice_vulkan(
     if (query.dim() != 4 || key.dim() != 4 || value.dim() != 4) return math;
     at::ScalarType dtype = query.scalar_type();
     if (!is_dtype_float(dtype) || key.scalar_type() != dtype || value.scalar_type() != dtype) return math;
-    if (!can_dispatch(get_device_context(query), torchvulkan::Kernel::ATTENTION_SIMD, dtype)) return math;
+    if (!attention_compute_dtype(get_device_context(query), dtype)) return math;
     if (attn_mask.has_value() && attn_mask->defined() && attn_mask->scalar_type() != at::kBool && attn_mask->scalar_type() != dtype) return math;
 
     int64_t heads = query.size(1);
@@ -923,6 +939,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, c10::SymInt, c10::Sym
 {
     TORCH_CHECK(dropout_p == 0.0, "torchvulkan [ERROR]: fused attention doesn't support dropout; it runs on the math backend.");
     at::Tensor bias = attn_bias.has_value() ? *attn_bias : at::Tensor();
+    const at::ScalarType dtype = query.scalar_type();
+    const at::ScalarType compute = attention_compute_dtype(get_device_context(query), dtype).value_or(dtype);
+    if (compute != dtype) {
+        auto r = sdpa_forward_vulkan(as_compute(query, compute), as_compute(key, compute), as_compute(value, compute),
+            as_compute(bias, compute), dropout_p, is_causal, false, scale);
+        std::get<0>(r) = std::get<0>(r).to(dtype);
+        return r;
+    }
     Attention a = prepare_attention(query, key, value, bias, is_causal, scale);
 
     at::Tensor out, lse;
@@ -957,6 +981,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> sdpa_backward_vulkan(
     std::optional<double> scale)
 {
     TORCH_CHECK(dropout_p == 0.0, "torchvulkan [ERROR]: fused attention doesn't support dropout; it runs on the math backend.");
+    const at::ScalarType dtype = query.scalar_type();
+    const at::ScalarType compute = attention_compute_dtype(get_device_context(query), dtype).value_or(dtype);
+    if (compute != dtype) {
+        auto r = sdpa_backward_vulkan(as_compute(grad_out, compute), as_compute(query, compute), as_compute(key, compute),
+            as_compute(value, compute), as_compute(attn_bias, compute), grad_input_mask, as_compute(out, compute), logsumexp, {}, {}, 0, 0,
+            dropout_p, is_causal, {}, {}, scale);
+        auto narrow = [&](at::Tensor& g, const at::Tensor& like) { if (g.defined()) g = g.to(like.scalar_type()); };
+        narrow(std::get<0>(r), query);
+        narrow(std::get<1>(r), key);
+        narrow(std::get<2>(r), value);
+        if (attn_bias.defined()) narrow(std::get<3>(r), attn_bias);
+        return r;
+    }
     Attention a = prepare_attention(query, key, value, attn_bias, is_causal, scale);
     std::array<bool, 4> mask = grad_input_mask;
     mask[3] = mask[3] && attn_bias.defined();
