@@ -68,8 +68,11 @@ at::Tensor dispatch_reduce_shader(
         c10::elementSize(stype) <= 4 &&
         (!dtype_needs_extended || device->support_subgroup_extended_types);
 
+    // a strided reduced dim (a column sum, such as a bias gradient): the subgroup kernel's lanes would each read their
+    // own cache line, so the plain kernel takes it with neighbouring outputs on neighbouring threads
+    bool columns = self.stride(dim) != 1 && numel_out > 1;
     bool use_subgroup =
-        has_subgroup &&
+        has_subgroup && !columns &&
         device->support_subgroup_arithmetic &&
         device->default_subgroup_size > 0 &&
         dtype_supported_subgroup &&
@@ -81,9 +84,13 @@ at::Tensor dispatch_reduce_shader(
     static constexpr uint64_t TARGET_ITEMS = 1u << 14;
     static constexpr uint64_t MIN_CHUNK = 1024;
     
+    // a column reduction's threads each read a whole chunk with one load in flight, so it splits into more, shorter
+    // chunks to keep enough loads in flight to cover memory latency
+    const uint64_t target_items = columns ? (uint64_t(1) << 17) : TARGET_ITEMS;
+    const uint64_t min_chunk = columns ? 64 : MIN_CHUNK;
     uint64_t split = 1;
-    if (numel_out < TARGET_ITEMS && static_cast<uint64_t>(reduce_size) >= 2 * MIN_CHUNK) {
-        split = std::min<uint64_t>((TARGET_ITEMS + numel_out - 1) / numel_out, static_cast<uint64_t>(reduce_size) / MIN_CHUNK);
+    if (numel_out < target_items && static_cast<uint64_t>(reduce_size) >= 2 * min_chunk) {
+        split = std::min<uint64_t>((target_items + numel_out - 1) / numel_out, static_cast<uint64_t>(reduce_size) / min_chunk);
     }
     uint32_t chunk = static_cast<uint32_t>((reduce_size + split - 1) / split);
     split = (reduce_size + chunk - 1) / chunk; // every chunk non-empty
@@ -97,6 +104,7 @@ at::Tensor dispatch_reduce_shader(
         .OP_TYPE = operation,
         .NDIM = ndim32,
         .WG_x = workgroupSizeX,
+        .COLUMNS = static_cast<uint32_t>(columns && !use_subgroup),
     };
 
     MetadataBuilder metadataBuilder = get_shape_metadata(out_sizes, {self.strides()});
@@ -258,6 +266,26 @@ at::Tensor reduce_dims_vulkan(
     }
 
     if (dim_list.empty()) return self.clone();
+
+    // a contiguous tensor's neighbouring dims that are both reduced, or both kept, are one dim: (B, C, H, W) over
+    // (0, 2, 3) is (B, C, H * W) over (0, 2), one pass fewer, and (B, T, D) over (0, 1) is one column reduction
+    if (self.dim() >= 2 && self.is_contiguous()) {
+        std::vector<bool> reduced(self.dim(), false);
+        for (int64_t d : dim_list) reduced[d] = true;
+        std::vector<int64_t> merged_sizes, merged_dims, out_sizes;
+        for (int64_t d = 0; d < self.dim(); d++) {
+            if (d > 0 && reduced[d] == reduced[d - 1]) merged_sizes.back() *= self.size(d);
+            else {
+                merged_sizes.push_back(self.size(d));
+                if (reduced[d]) merged_dims.push_back(static_cast<int64_t>(merged_sizes.size()) - 1);
+            }
+            if (keepdim || !reduced[d]) out_sizes.push_back(reduced[d] ? 1 : self.size(d));
+        }
+        if (static_cast<int64_t>(merged_sizes.size()) < self.dim()) {
+            at::Tensor r = reduce_dims_vulkan(self.view(merged_sizes), at::IntArrayRef(merged_dims), /*keepdim=*/false, operation, empty_value, has_subgroup);
+            return unview(r.reshape(out_sizes));
+        }
+    }
 
     // reduce highest dims first so earlier indices stay valid when keepdim=false
     std::sort(dim_list.begin(), dim_list.end(), std::greater<int64_t>());

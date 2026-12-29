@@ -6,6 +6,7 @@ import core.indexing;
 [[vk::constant_id(0)]] public const uint OP_TYPE = 0;
 [[vk::constant_id(1)]] public const uint NDIM = 0;
 [[vk::constant_id(2)]] public const uint WG_x = 0;
+[[vk::constant_id(3)]] public const uint COLUMNS = 0; // shared with reduce.slang's Spec; unused here
 
 public struct Metadata
 {

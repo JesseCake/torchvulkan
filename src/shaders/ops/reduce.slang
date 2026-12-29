@@ -6,6 +6,9 @@ import core.indexing;
 [[vk::constant_id(0)]] public const uint OP_TYPE = 0;
 [[vk::constant_id(1)]] public const uint NDIM = 0;
 [[vk::constant_id(2)]] public const uint WG_x = 0;
+// 1: the reduced dim is strided, so neighbouring threads take neighbouring outputs (whose inputs are adjacent in
+// memory) and the chunks of a split are the outer index; 0: neighbouring threads take the chunks of one output
+[[vk::constant_id(3)]] public const uint COLUMNS = 0;
 
 public struct Metadata
 {
@@ -49,10 +52,10 @@ public void baseReduceKernel<T : ITorchVulkan, Op : IReduceOp<T>>(
     uint idx = flat_thread(gi, WG_x);
     if (uint64_t(idx) >= numel_out * split) return;
 
-    uint out_idx = idx / split;
-    uint r_begin = (idx % split) * chunk;
+    uint out_idx = COLUMNS == 1 ? idx % uint(numel_out) : idx / split;
+    uint part = COLUMNS == 1 ? idx / uint(numel_out) : idx % split;
+    uint r_begin = part * chunk;
     uint r_end = min(reduce_size, r_begin + chunk);
-
 
     Metadata md = *(Metadata*)address_metadata;
     uint* strides_in = (uint*)md.strides_in;
@@ -65,7 +68,7 @@ public void baseReduceKernel<T : ITorchVulkan, Op : IReduceOp<T>>(
     T acc = T.load(address_in, idx_in + r_begin * reduce_stride);
     for (uint r = r_begin + 1; r < r_end; r++) acc = Op.combine(acc, T.load(address_in, idx_in + r * reduce_stride));
 
-    T.store(address_out, idx, acc);
+    T.store(address_out, out_idx * split + part, acc);
 }
 
 public void dispatchReduce<T : ITorchVulkan>(uint3 gi, ReducePushConstants pcs)
