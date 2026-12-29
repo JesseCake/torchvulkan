@@ -4,6 +4,11 @@
 #include <c10/util/accumulate.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <functional>
+#include <limits>
+#include <map>
+#include <mutex>
 #include <tuple>
 #include <vector>
 #include "vulkan/vulkan_context.h"
@@ -947,6 +952,74 @@ ConvProblem transposed_problem(const at::Tensor& y, const at::Tensor& weight, co
     return ConvProblem{g, y.size(0), groups, weight.size(1), y.size(1) / groups, in, out};
 }
 
+// a 1 x 1 convolution with unit stride, no padding and one group is a matmul over each image's positions, which the
+// tiled matmul can run faster than the implicit-GEMM kernel (the BC-250: 64 -> 256 channels at 56 x 56, 3.8 -> 0.8 ms
+// forward) or slower (2048 -> 512 at 7 x 7); each pass of each shape times both once and keeps the faster
+bool pointwise(const ConvProblem& p)
+{
+    if (p.groups != 1) return false;
+    for (size_t d = 0; d < p.g.kernel.size(); d++) {
+        if (p.g.kernel[d] != 1 || p.g.stride[d] != 1 || p.g.padding[d] != 0) return false;
+    }
+    return true;
+}
+
+enum class PointwisePass : int64_t { FORWARD = 0, GRAD_INPUT = 1, GRAD_WEIGHT = 2 };
+
+bool pointwise_prefers_matmul(const at::Tensor& like, PointwisePass pass, const ConvProblem& p, const std::function<void()>& conv,
+    const std::function<void()>& matmul)
+{
+    static std::mutex mutex;
+    static std::map<std::vector<int64_t>, bool> chosen;
+    DeviceContext* device = get_device_context(like);
+    const std::vector<int64_t> key{reinterpret_cast<int64_t>(device), static_cast<int64_t>(pass), static_cast<int64_t>(like.scalar_type()),
+        p.n, p.cx, p.cy, c10::multiply_integers(p.out)};
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = chosen.find(key);
+        if (it != chosen.end()) return it->second;
+    }
+    conv(); // compile, tune and warm both before timing them, alternately so a clock ramp favours neither
+    matmul();
+    device->flush();
+    double best[2] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+    for (int round = 0; round < 3; round++) {
+        for (int which = 0; which < 2; which++) {
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 3; i++) (which == 1 ? matmul : conv)();
+            device->flush();
+            best[which] = std::min(best[which], std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        }
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    return chosen.emplace(key, best[1] < best[0]).first->second;
+}
+
+std::vector<int64_t> conv_shape(int64_t n, int64_t channels, const std::vector<int64_t>& spatial)
+{
+    std::vector<int64_t> shape = {n, channels};
+    shape.insert(shape.end(), spatial.begin(), spatial.end());
+    return shape;
+}
+
+at::Tensor pointwise_forward(const ConvProblem& p, const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias)
+{
+    at::Tensor y = at::matmul(weight.view({p.cy, p.cx}), x.view({p.n, p.cx, -1}));
+    if (bias.defined()) y.add_(bias.view({1, p.cy, 1}));
+    return y.view(conv_shape(p.n, p.cy, p.out));
+}
+
+at::Tensor pointwise_grad_input(const ConvProblem& p, const at::Tensor& go, const at::Tensor& weight)
+{
+    return at::matmul(weight.view({p.cy, p.cx}).t(), go.view({p.n, p.cy, -1})).view(conv_shape(p.n, p.cx, p.in));
+}
+
+at::Tensor pointwise_grad_weight(const ConvProblem& p, const at::Tensor& x, const at::Tensor& go, c10::IntArrayRef weight_sizes)
+{
+    // per image [cy, positions] x [positions, cx], summed over the batch
+    return at::sum(at::matmul(go.view({p.n, p.cy, -1}), x.view({p.n, p.cx, -1}).transpose(1, 2)), 0).view(weight_sizes);
+}
+
 at::MemoryFormat conv_memory_format(const at::Tensor& input, const at::Tensor& weight)
 {
     for (at::MemoryFormat format : {input.suggest_memory_format(), weight.suggest_memory_format()}) {
@@ -1011,6 +1084,11 @@ at::Tensor convolution_vulkan(
     ConvProblem p = transposed ? transposed_problem(xc, w, g, groups, output_size) : forward_problem(xc, w, g, groups);
     at::MemoryFormat format = conv_memory_format(input, weight);
     if (implicit_gemm_supported(p, {xc, w, b})) {
+        if (!transposed && pointwise(p) &&
+            pointwise_prefers_matmul(xc, PointwisePass::FORWARD, p, [&]() { (void)implicit_forward(p, xc, w, b); },
+                [&]() { (void)pointwise_forward(p, xc, w, b); })) {
+            return pointwise_forward(p, xc, w, b).contiguous(format);
+        }
         return (transposed ? implicit_grad_input(p, xc, w, b) : implicit_forward(p, xc, w, b)).contiguous(format);
     }
 
@@ -1051,8 +1129,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_vulkan(const
     const at::Tensor& x = transposed ? go : in;
     const at::Tensor& y = transposed ? in : go;
     if (implicit_gemm_supported(p, {x, w, y})) {
-        if (output_mask[0]) grad_input = transposed ? implicit_forward(p, go, w, at::Tensor()) : implicit_grad_input(p, go, w, at::Tensor());
-        if (output_mask[1]) grad_weight = implicit_grad_weight(p, x, y, weight.sizes());
+        bool pw = !transposed && pointwise(p);
+        if (output_mask[0]) {
+            if (pw && pointwise_prefers_matmul(go, PointwisePass::GRAD_INPUT, p, [&]() { (void)implicit_grad_input(p, go, w, at::Tensor()); },
+                          [&]() { (void)pointwise_grad_input(p, go, w); })) {
+                grad_input = pointwise_grad_input(p, go, w);
+            } else {
+                grad_input = transposed ? implicit_forward(p, go, w, at::Tensor()) : implicit_grad_input(p, go, w, at::Tensor());
+            }
+        }
+        if (output_mask[1]) {
+            if (pw && pointwise_prefers_matmul(go, PointwisePass::GRAD_WEIGHT, p, [&]() { (void)implicit_grad_weight(p, x, y, weight.sizes()); },
+                          [&]() { (void)pointwise_grad_weight(p, x, y, weight.sizes()); })) {
+                grad_weight = pointwise_grad_weight(p, x, y, weight.sizes());
+            } else {
+                grad_weight = implicit_grad_weight(p, x, y, weight.sizes());
+            }
+        }
     }
 
     if (output_mask[0] && !grad_input.defined()) {
