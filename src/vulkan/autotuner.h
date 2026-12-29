@@ -92,6 +92,7 @@ private:
     void save(uint64_t hash, uint64_t tuned_id, const TuneConfig& config);
 
     double first_look(const TuneDispatch& d);
+    void warm_clocks(const TuneDispatch& d);
     TuneConfig fastest(const TuneSpace& space, BuildDispatch build);
     void compile(const std::vector<TuneConfig>& configs, BuildDispatch build);
 };

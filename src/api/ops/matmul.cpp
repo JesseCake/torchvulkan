@@ -280,7 +280,7 @@ std::vector<uint32_t> matmul_tiled_options(DeviceContext* device, c10::ScalarTyp
 }
 
 // B as [batch, K, N] contiguous along N
-at::Tensor n_major_copy(const at::Tensor& b) { return b.transpose(1, 2).contiguous().transpose(1, 2); }
+at::Tensor n_major_copy(const at::Tensor& b) { return b.contiguous(); }
 
 // wall time of `work` for this key, timed once: the tuner adds it to a config's kernel time (as attention's merge_ns)
 double timed_once_ns(DeviceContext* device, const std::vector<int64_t>& key, const std::function<void()>& work)
@@ -292,7 +292,8 @@ double timed_once_ns(DeviceContext* device, const std::vector<int64_t>& key, con
     if (it != cache.end()) return it->second;
     work();
     device->flush();
-    const int runs = 3;
+    // enough runs between the two flushes that the submit-and-wait latency doesn't swamp a short copy or sum
+    const int runs = 20;
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < runs; i++) work();
     device->flush();

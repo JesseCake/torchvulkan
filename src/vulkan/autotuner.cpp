@@ -41,6 +41,10 @@ constexpr double KERNEL_DROP_FACTOR = 20.0;
 constexpr uint64_t PROBE_MAX_WORKGROUPS = 512;
 // timed before each probe, so a probe whose workgroups each run long can't trip a GPU watchdog
 constexpr uint64_t FIRST_LOOK_WORKGROUPS = 64;
+// a GPU that was idle runs at low clocks for its first tens of milliseconds of work: the warm-up before a search runs
+// one config until its time stops falling by more than WARM_SETTLED, for at most WARM_MAX_SECONDS
+constexpr double WARM_SETTLED = 0.97;
+constexpr double WARM_MAX_SECONDS = 0.3;
 
 // cuts the grid to at most max_groups (keeping z, then y, whole) and returns the fraction kept;
 double shrink_to_probe(TuneDispatch& d, uint64_t max_groups = PROBE_MAX_WORKGROUPS)
@@ -289,6 +293,22 @@ void Autotuner::compile(const std::vector<TuneConfig>& configs, BuildDispatch bu
     for (std::thread& t : pool) t.join();
 }
 
+// runs a probe-sized slice of `d` until its time settles, so the search doesn't time its first configs at idle clocks
+// (and rank them against later ones timed at full clocks); a GPU that is already busy settles on the second span
+void Autotuner::warm_clocks(const TuneDispatch& d)
+{
+    TuneDispatch part = d;
+    shrink_to_probe(part);
+    const auto start = std::chrono::steady_clock::now();
+    double previous = std::numeric_limits<double>::infinity();
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < WARM_MAX_SECONDS)
+    {
+        const double time = device->shader_manager->getTimestamp(part.key, part.subgroupSize, part.spd, part.pcs, part.groupX, part.groupY, part.groupZ, 8);
+        if (time > WARM_SETTLED * previous) break;
+        previous = time;
+    }
+}
+
 // times a slice of the grid and scales it to the whole, so a config whose workgroups each run long can't trip a GPU watchdog
 double Autotuner::first_look(const TuneDispatch& d)
 {
@@ -305,6 +325,12 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, BuildDispatch build)
 
     const auto start = std::chrono::steady_clock::now();
     auto elapsed = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
+
+    try {
+        warm_clocks(build(configs.front()));
+    } catch (const c10::Error&) {
+        // the search reports a config that can't be built
+    }
 
     // every config timed so far (probe or full), and the best full timing over all kernels
     struct Timing { double time; bool full; };

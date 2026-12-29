@@ -69,8 +69,11 @@ struct Operand
             uint mn, k;
             if (k_contiguous) { mn = first + item / 4; k = k0 + 4 * (item % 4); }
             else { k = k0 + item / 32; mn = first + 4 * (item % 32); }
+            // load unconditionally from a clamped address and select after: a load under a branch makes the
+            // compiler wait for it at the branch's end, which serialises the tile's loads and defeats the prefetch
             bool inside = mn < limit && k < K;
-            r[p] = inside ? load4(base, k_contiguous ? mn * along + k : k * along + mn) : uint4(0);
+            uint4 v = load4(base, inside ? (k_contiguous ? mn * along + k : k * along + mn) : 0);
+            r[p] = inside ? v : uint4(0);
         }
     }
 
