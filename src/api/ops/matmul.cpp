@@ -629,7 +629,9 @@ at::Tensor dispatch_matmul_simd_shader(
     bool dot2_unaligned = matmul_dot2_kind(device, result_dtype) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
     TuneKey problem = matmul_tune_key(ops, M, N, K, B)
                           .add("dot2_unaligned", dot2_unaligned)
-                          .add("packed_half", result_dtype == at::kHalf && matmul_packed_half_allowed());
+                          .add("packed_half", result_dtype == at::kHalf && matmul_packed_half_allowed())
+                          // a split of K is only valid for a plain product, so a choice made for one can't serve a call with an epilogue
+                          .add("plain", plain);
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype}, problem, make_space,
         [&](const TuneConfig& c) { return with_extra(c, make_dispatch(c, 0, std::min(max_batch / c["split"], B))); });
     if (config.empty()) {
@@ -639,6 +641,7 @@ at::Tensor dispatch_matmul_simd_shader(
 
     // the batch is the grid's z dimension, so it goes in chunks of the device's limit (over the split's slices)
     const uint32_t split = config["split"];
+    TORCH_CHECK(split == 1 || plain, "torchvulkan [ERROR]: a split-K matmul config was selected for a matmul with an epilogue.");
     const int64_t chunk = max_batch / split;
     if (config["tiled"] != 0 && split > 1) {
         for (int64_t b0 = 0; b0 < B; b0 += chunk) {
