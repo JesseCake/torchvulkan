@@ -955,6 +955,18 @@ at::MemoryFormat conv_memory_format(const at::Tensor& input, const at::Tensor& w
     return at::MemoryFormat::Contiguous;
 }
 
+// a float dtype the device emulates (bfloat16 on devices without it) has no implicit-GEMM or Winograd kernel, which
+// hold their elements in vectors: such a convolution runs on the float32 kernels, its inputs widened and its results
+// narrowed, rather than as im2col and batched matmuls
+bool conv_runs_widened(const at::Tensor& input)
+{
+    at::ScalarType dtype = input.scalar_type();
+    DeviceContext* device = get_device_context(input);
+    return is_low_prec(dtype) && !can_dispatch(device, torchvulkan::Kernel::CONV_SIMD, dtype) && can_dispatch(device, torchvulkan::Kernel::CONV_SIMD, at::kFloat);
+}
+
+at::Tensor widened(const at::Tensor& t) { return t.defined() ? t.to(at::kFloat) : t; }
+
 at::Tensor convolution_vulkan(
     const at::Tensor& input,
     const at::Tensor& weight,
@@ -973,6 +985,11 @@ at::Tensor convolution_vulkan(
             t == &weight ? "weight" : "bias", " type (", t->toString(), ") should be the same");
     }
     TORCH_CHECK_NOT_IMPLEMENTED(input.scalar_type() != at::kBool, "convolution is not implemented for '", input.scalar_type(), "'");
+    if (conv_runs_widened(input)) {
+        c10::optional<at::Tensor> b = bias.has_value() && bias->defined() ? c10::optional<at::Tensor>(widened(*bias)) : bias;
+        return convolution_vulkan(widened(input), widened(weight), b, stride_, padding_, dilation_, transposed, output_padding_, groups_)
+            .to(input.scalar_type());
+    }
     int64_t groups = groups_.guard_int(__FILE__, __LINE__);
     std::vector<int64_t> kernel = spatial_kernel(weight);
     int64_t dims = static_cast<int64_t>(kernel.size());
@@ -1011,6 +1028,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_vulkan(const
     c10::SymIntArrayRef stride_, c10::SymIntArrayRef padding_, c10::SymIntArrayRef dilation_, bool transposed, c10::SymIntArrayRef /* output_padding */,
     c10::SymInt groups_, std::array<bool, 3> output_mask)
 {
+    if (conv_runs_widened(input)) {
+        auto [gi, gw, gb] = convolution_backward_vulkan(widened(grad_output), widened(input), widened(weight), stride_, padding_, dilation_,
+            transposed, c10::SymIntArrayRef(), groups_, output_mask);
+        auto narrow = [](const at::Tensor& g, const at::Tensor& like) { return g.defined() ? g.to(like.scalar_type()) : g; };
+        return std::make_tuple(narrow(gi, input), narrow(gw, weight), narrow(gb, grad_output));
+    }
     int64_t groups = groups_.guard_int(__FILE__, __LINE__);
     std::vector<int64_t> kernel = spatial_kernel(weight);
     int64_t dims = static_cast<int64_t>(kernel.size());
