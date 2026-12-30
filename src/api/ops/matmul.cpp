@@ -594,7 +594,7 @@ at::Tensor dispatch_matmul_simd_shader(
             {"subgroup", subgroup_size_options(device)},
             {"dot2", matmul_dot2_options(device, result_dtype)},
             {"tiled", matmul_tiled_options(device, result_dtype, ops, B)},
-            {"split", {1, 2, 4, 8}},
+            {"split", {1, 2, 4, 8, 16, 32}},
             // the float16 kernel can hold the next K tile in registers or load it after this one's math: the registers
             // can make it spill
             {"prefetch", result_dtype == at::kHalf ? std::vector<uint32_t>{1, 0} : std::vector<uint32_t>{1}},
