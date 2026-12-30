@@ -1,4 +1,5 @@
 #pragma once
+#include <deque>
 #include <volk.h>
 #include <ATen/ATen.h>
 
@@ -115,6 +116,21 @@ private:
     static const uint64_t METADATA_BUFFER_SIZE = 1024 * 1024; // 1MB
     std::unique_ptr<VulkanBuffer> metadata_buffer;
     uint64_t metadata_offset = 0;
+    std::vector<std::unique_ptr<VulkanBuffer>> spare_metadata;
+
+    // batches submitted and not yet known to have finished, oldest first: the CPU records the next batch while the GPU
+    // runs these. Each holds what must outlive it: staging buffers to cache and the metadata buffer it reads
+    struct InFlight {
+        DAGDispatcher::Submitted submitted;
+        std::vector<VulkanBuffer*> release;
+        std::unique_ptr<VulkanBuffer> metadata;
+    };
+    std::deque<InFlight> in_flight;
+    static constexpr size_t MAX_IN_FLIGHT = 2;
+    void retireOldest();
+    void retireFinished();
+    void waitAll();
+    std::unique_ptr<VulkanBuffer> newMetadataBuffer();
 
     static constexpr size_t MIN_PENDING_BYTES_FLUSH_THRESHOLD = 256ull << 20;
     static constexpr size_t MAX_PENDING_OPS = 512;
@@ -133,7 +149,8 @@ private:
     void checkLayout(uint32_t binary, const SpecializationBuilder& specConstants, const PushConstantBuilder* pushConstants);
     std::mutex layout_mutex_;
     std::vector<std::vector<uint64_t>> checkedLayouts;
-    void submit();
+    // wait: return only once the GPU has finished all submitted work
+    void submit(bool wait = true);
     uint64_t registerMetadata(const Metadata& metadata);
     void trackPending(const MemoryRange& range);
     void flushIfPending();

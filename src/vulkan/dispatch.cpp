@@ -63,7 +63,7 @@ void DAGDispatcher::recordHostBarrier(VkCommandBuffer cmd)
     device->device_table.vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations, VkQueryPool span)
+DAGDispatcher::Submitted DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations, VkQueryPool span)
 {
     // all elements in the vector depend on the key
     std::unordered_map<const OpInfo*, std::vector<const OpInfo*>> dependents;
@@ -114,6 +114,8 @@ void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operati
     }
 
     VkCommandBuffer cmd = device->cache.allocateCommandBuffer();
+    // earlier batches may still be running: order this one after them, as a buffer they used may be reused here
+    recordBarrier(cmd);
     if (span != VK_NULL_HANDLE) {
         device->device_table.vkCmdResetQueryPool(cmd, span, 0, 2);
         device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, span, 0);
@@ -168,10 +170,20 @@ void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operati
         TORCH_CHECK(false, "torchvulkan [ERROR]: vkQueueSubmit failed with VkResult ", submit_result, ".");
     }
 
-    VkResult wait_result = device->device_table.vkWaitForFences(device->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    return {cmd, fence};
+}
+
+void DAGDispatcher::wait(const Submitted& submitted)
+{
+    VkResult wait_result = device->device_table.vkWaitForFences(device->device, 1, &submitted.fence, VK_TRUE, UINT64_MAX);
     TORCH_CHECK(wait_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). It may have run out of memory, or a shader ran past the GPU watchdog timeout.");
     TORCH_CHECK(wait_result == VK_SUCCESS, "torchvulkan [ERROR]: Wait for fence failed with VkResult ", wait_result, ".");
 
-    device->cache.deleteCommandBuffer(cmd);
-    device->cache.deleteFence(fence);
+    device->cache.deleteCommandBuffer(submitted.cmd);
+    device->cache.deleteFence(submitted.fence);
+}
+
+bool DAGDispatcher::done(const Submitted& submitted)
+{
+    return device->device_table.vkGetFenceStatus(device->device, submitted.fence) == VK_SUCCESS;
 }

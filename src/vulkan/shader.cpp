@@ -36,9 +36,7 @@ VulkanShaderManager::VulkanShaderManager(DeviceContext* device)
     shaderModuleCache.assign(torchvulkan::NUM_SHADER_BINARIES, VK_NULL_HANDLE);
     checkedLayouts.resize(torchvulkan::NUM_SHADER_BINARIES);
 
-    metadata_buffer = std::make_unique<VulkanBuffer>(device);
-    VkResult result = metadata_buffer->createBuffer(METADATA_BUFFER_SIZE, MemoryUsage::HOST_TO_DEVICE);
-    TORCH_CHECK(result == VK_SUCCESS, "torchvulkan [ERROR]: Failed to allocate the metadata buffer.");
+    metadata_buffer = newMetadataBuffer();
 
     VkPushConstantRange pushConstant{};
     pushConstant.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -61,14 +59,54 @@ VulkanShaderManager::VulkanShaderManager(DeviceContext* device)
 
 VulkanShaderManager::~VulkanShaderManager()
 {
+    try {
+        std::lock_guard<std::mutex> lock(record_mutex_);
+        waitAll();
+    } catch (...) {
+    }
     clearCache();
+}
+
+std::unique_ptr<VulkanBuffer> VulkanShaderManager::newMetadataBuffer()
+{
+    if (!spare_metadata.empty()) {
+        std::unique_ptr<VulkanBuffer> buffer = std::move(spare_metadata.back());
+        spare_metadata.pop_back();
+        return buffer;
+    }
+    auto buffer = std::make_unique<VulkanBuffer>(device);
+    VkResult result = buffer->createBuffer(METADATA_BUFFER_SIZE, MemoryUsage::HOST_TO_DEVICE);
+    TORCH_CHECK(result == VK_SUCCESS, "torchvulkan [ERROR]: Failed to allocate the metadata buffer.");
+    return buffer;
+}
+
+void VulkanShaderManager::retireOldest()
+{
+    // assume active mutex
+    InFlight batch = std::move(in_flight.front());
+    in_flight.pop_front();
+    dispatcher.wait(batch.submitted);
+    for (VulkanBuffer* buffer : batch.release) device->cache.deleteBuffer(buffer);
+    if (batch.metadata) spare_metadata.push_back(std::move(batch.metadata));
+}
+
+void VulkanShaderManager::retireFinished()
+{
+    // assume active mutex
+    while (!in_flight.empty() && dispatcher.done(in_flight.front().submitted)) retireOldest();
+}
+
+void VulkanShaderManager::waitAll()
+{
+    // assume active mutex
+    while (!in_flight.empty()) retireOldest();
 }
 
 uint64_t VulkanShaderManager::registerMetadata(const Metadata& metadata)
 {
     // assume active mutex
     metadata_offset = (metadata_offset + 7) & ~uint64_t(7);
-    if (metadata_offset + metadata.size > METADATA_BUFFER_SIZE) submit();
+    if (metadata_offset + metadata.size > METADATA_BUFFER_SIZE) submit(/*wait=*/false);
 
     uint64_t block_offset = metadata_offset;
     uint8_t* block = static_cast<uint8_t*>(metadata_buffer->data()) + block_offset;
@@ -99,27 +137,40 @@ std::unique_lock<std::mutex> VulkanShaderManager::flushAndLock()
     return lock;
 }
 
-void VulkanShaderManager::submit()
+void VulkanShaderManager::submit(bool wait)
 {
     // assume active mutex
     if (metadata_offset > 0) metadata_buffer->flush();
+    if (!operations.empty()) {
+        std::vector<std::unique_ptr<OpInfo>> batch = std::move(operations);
+        operations.clear();
+        pending_buffers.clear();
+        pending_bytes = 0;
+
+        // if this throws the GPU may still be using the staging buffers, so they are leaked rather than reused
+        const bool profiled = Profiler::active() && supportsTimestamps();
+        InFlight submitted{dispatcher.dispatch(batch, profiled ? timestampQueries() : VK_NULL_HANDLE), std::move(release_after_flush), nullptr};
+        release_after_flush.clear();
+        // the batch reads its metadata as it runs, so the next one writes to another buffer
+        if (metadata_offset > 0) {
+            submitted.metadata = std::move(metadata_buffer);
+            metadata_buffer = newMetadataBuffer();
+        }
+        in_flight.push_back(std::move(submitted));
+        if (profiled) {
+            waitAll();
+            Profiler::record(*batch.back(), device->index, readTimestamps(1));
+        }
+    }
     metadata_offset = 0;
-    if (operations.empty()) return;
 
-    std::vector<std::unique_ptr<OpInfo>> batch = std::move(operations);
-    std::vector<VulkanBuffer*> release = std::move(release_after_flush);
-    operations.clear();
-    release_after_flush.clear();
-    pending_buffers.clear();
-    pending_bytes = 0;
-
-    // if this throws the GPU may still be using the staging buffers, so they are leaked rather than reused
-    const bool profiled = Profiler::active() && supportsTimestamps();
-    dispatcher.dispatch(batch, profiled ? timestampQueries() : VK_NULL_HANDLE);
-    if (profiled) Profiler::record(*batch.back(), device->index, readTimestamps(1));
-
-    for (VulkanBuffer* buffer : release) device->cache.deleteBuffer(buffer);
-    device->trimToBudget();
+    retireFinished();
+    while (in_flight.size() > MAX_IN_FLIGHT) retireOldest();
+    // cached buffers are released only once no batch can be using them
+    if (wait || device->overBudget()) {
+        waitAll();
+        device->trimToBudget();
+    }
 }
 
 OpInfo* VulkanShaderManager::buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
@@ -312,7 +363,7 @@ void VulkanShaderManager::flushIfPending()
 {
     // assume active mutex
     bool too_many_bytes = pending_bytes > MIN_PENDING_BYTES_FLUSH_THRESHOLD && pending_bytes > device->memoryBudget() / 4;
-    if (too_many_bytes || operations.size() >= MAX_PENDING_OPS || Profiler::active()) submit();
+    if (too_many_bytes || operations.size() >= MAX_PENDING_OPS || Profiler::active()) submit(/*wait=*/false);
 }
 
 void VulkanShaderManager::dispatchCopy(
