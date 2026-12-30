@@ -800,6 +800,7 @@ bool dispatch_winograd_coop_shader(const FusedWinograd& w)
             uint64_t scratch = c10::elementSize(accumulate) * tile_rows * tile_cols;
             return staged + scratch <= limits.maxComputeSharedMemorySize && grid_fits(tile_rows, tile_cols);
         };
+        space.kernels = {ShaderKey{torchvulkan::Kernel::WINOGRAD_SIMD, dtype}};
         return space;
     };
 

@@ -708,6 +708,10 @@ const TuneConfig& choose(const Attention& a, AttentionMode mode, const at::Tenso
             if (!grid_valid(mode, a, t, device)) return false;
             return t.kernel == COOP_KERNEL ? coop_valid(mode, a, t, device) : simd_valid(mode, a, t, device);
         };
+        using torchvulkan::Kernel;
+        space.kernels = {ShaderKey{forward ? Kernel::ATTENTION_SIMD : Kernel::ATTENTION_SIMD_BACKWARD, a.dtype},
+                         ShaderKey{forward ? Kernel::ATTENTION_COOP : Kernel::ATTENTION_COOP_BACKWARD, a.dtype},
+                         ShaderKey{dot2_kernel(mode, device), a.dtype}};
         return space;
     };
 

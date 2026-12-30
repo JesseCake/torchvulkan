@@ -181,6 +181,12 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
         tuned_id = fnv(tuned_id, p.name.data(), p.name.size() + 1);
         tuned_id = fnv(tuned_id, p.options.data(), p.options.size() * sizeof(uint32_t));
     }
+    // and for the same binaries of the space's other kernels (the keyed one's hash is stored with the choice)
+    for (const ShaderKey& other : space.kernels) {
+        if (std::optional<uint32_t> b = device->shader_manager->tryResolveBinary(other)) {
+            tuned_id = fnv(tuned_id, &torchvulkan::SHADER_BINARIES[*b].hash, sizeof(uint64_t));
+        }
+    }
 
     const uint64_t hash = torchvulkan::SHADER_BINARIES[binary].hash;
     TuneConfig cached;

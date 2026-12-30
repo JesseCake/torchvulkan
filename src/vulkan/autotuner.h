@@ -37,6 +37,9 @@ struct TuneSpace
 {
     std::vector<TuneParam> params;
     std::function<bool(const TuneConfig&)> valid;
+    // every kernel the configs can dispatch besides the one select() is keyed on: a stored choice holds only while
+    // all of their binaries are unchanged, so a kernel improved in a new build is timed again
+    std::vector<ShaderKey> kernels;
     std::vector<TuneConfig> configs() const;
     bool admits(const TuneConfig& config) const;
     std::optional<size_t> kernel_param() const;

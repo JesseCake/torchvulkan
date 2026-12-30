@@ -613,6 +613,10 @@ at::Tensor dispatch_matmul_simd_shader(
             // the float32 / bfloat16 kernel's 128 x 32 tile, for few columns
             {"narrow", result_dtype != at::kHalf && N <= 64 ? std::vector<uint32_t>{0, 1} : std::vector<uint32_t>{0}},
         };
+        using torchvulkan::Kernel;
+        for (Kernel k : {Kernel::MATMUL_DOT2, Kernel::MATMUL_DOT2_PLAIN, Kernel::MATMUL_TILED, Kernel::MATMUL_TILED_HALF}) {
+            space.kernels.push_back(ShaderKey{k, result_dtype});
+        }
         space.valid = [&](const TuneConfig& config) {
             if (config["tiled"] == 0) return config["split"] == 1 && config["prefetch"] == 1 && config["narrow"] == 0 && matmul_simd_fits(device, compute_type, config["tile_m"], config["subgroup"], M, N);
             // the tiled kernel has one tile shape and no dot2 form; a split needs K to split, and its z slices
@@ -854,6 +858,8 @@ at::Tensor dispatch_matmul_coop_shader(
             {"simd_tile_m", {128, 64}, {SIMD_KERNEL}},
             {"simd_dot2", matmul_dot2_options(device, promoted_type), {SIMD_KERNEL}},
         };
+        using torchvulkan::Kernel;
+        for (Kernel k : {Kernel::MATMUL_SIMD, Kernel::MATMUL_DOT2, Kernel::MATMUL_DOT2_PLAIN}) space.kernels.push_back(ShaderKey{k, promoted_type});
         space.valid = [&](const TuneConfig& config) {
             if (!is_coop(config)) return matmul_simd_fits(device, accumulate_type, config["simd_tile_m"], config["subgroup"], M, N);
             CoopTiling t = coop_tiling(config, config["block"], config["shared"]);
@@ -1169,6 +1175,7 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
             if (t.shared && coop.a_transposed && t.bk == block_k) return false;
             return coop_gemm_fits(device, coop, t, block_k, pad, 1, at::kChar, at::kInt);
         };
+        space.kernels = {ShaderKey{torchvulkan::Kernel::INT_MM, at::kChar}};
         return space;
     };
 
