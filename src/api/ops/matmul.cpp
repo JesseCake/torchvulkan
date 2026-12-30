@@ -246,6 +246,8 @@ bool matmul_dot2_vec_loads(const MatmulOperands& ops, int64_t b0)
 // loads, bfloat16 the same kernel with 8-byte loads widened to float32; float16 (matmul_tiled_half_main) packed half
 // math, K tiles of 32 and 16-byte loads
 const uint32_t MATMUL_TILED_TILE = 128;
+// the float32 / bfloat16 kernel's narrow tile is 128 x 32, for few columns
+const uint32_t MATMUL_TILED_NARROW = 32;
 
 uint32_t matmul_tiled_k(c10::ScalarType dtype) { return dtype == at::kHalf ? 32 : 16; }
 
@@ -374,6 +376,7 @@ TuneDispatch matmul_tiled_dispatch(
     const at::Scalar& beta,
     uint32_t split,
     uint32_t prefetch,
+    uint32_t narrow,
     int64_t b0,
     int64_t batch)
 {
@@ -383,7 +386,8 @@ TuneDispatch matmul_tiled_dispatch(
     uint32_t k_split = static_cast<uint32_t>(ceil_div(ceil_div(K, split), tile_k) * tile_k);
     uint32_t b_kmajor = static_cast<uint32_t>(other.stride(2) != 1), a_mmajor = static_cast<uint32_t>(ops.self_b.stride(2) != 1);
     DeviceContext* device = get_device_context(out);
-    const uint32_t groups_x = static_cast<uint32_t>(ceil_div(N, MATMUL_TILED_TILE)), groups_y = static_cast<uint32_t>(ceil_div(M, MATMUL_TILED_TILE));
+    const uint32_t groups_x = static_cast<uint32_t>(ceil_div(N, narrow ? MATMUL_TILED_NARROW : MATMUL_TILED_TILE));
+    const uint32_t groups_y = static_cast<uint32_t>(ceil_div(M, MATMUL_TILED_TILE));
     Bindings io;
     if (dtype == at::kHalf) {
         kernels::MatmulTiledHalf::Spec spec{
@@ -409,6 +413,7 @@ TuneDispatch matmul_tiled_dispatch(
         .TILED_BF16 = static_cast<uint32_t>(dtype == at::kBFloat16),
         .TILED_A_SCALAR = static_cast<uint32_t>(matmul_tiled_load(ops.self_b, b0, batch) == TiledLoad::SCALAR),
         .TILED_B_SCALAR = static_cast<uint32_t>(matmul_tiled_load(other, b0, batch) == TiledLoad::SCALAR),
+        .TILED_NARROW = narrow,
     };
     auto push = matmul_tiled_push<kernels::MatmulTiled::Push>(io, ops, other, out, partial, has_bias, alpha, beta, split, k_split, b0);
     return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_TILED, dtype}, device->default_subgroup_size, spec, push, io,
@@ -589,7 +594,7 @@ at::Tensor dispatch_matmul_simd_shader(
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
         if (config["tiled"] != 0) {
             return matmul_tiled_dispatch(ops, tiled_other(config["tiled"]), out, partial_for(config["split"], batch), has_bias, activation, alpha, beta,
-                config["split"], config["prefetch"], b0, batch);
+                config["split"], config["prefetch"], config["narrow"], b0, batch);
         }
         return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config["tile_m"], config["subgroup"], config["dot2"], b0, batch);
     };
@@ -605,9 +610,11 @@ at::Tensor dispatch_matmul_simd_shader(
             // the float16 kernel can hold the next K tile in registers or load it after this one's math: the registers
             // can make it spill
             {"prefetch", result_dtype == at::kHalf ? std::vector<uint32_t>{1, 0} : std::vector<uint32_t>{1}},
+            // the float32 / bfloat16 kernel's 128 x 32 tile, for few columns
+            {"narrow", result_dtype != at::kHalf && N <= 64 ? std::vector<uint32_t>{0, 1} : std::vector<uint32_t>{0}},
         };
         space.valid = [&](const TuneConfig& config) {
-            if (config["tiled"] == 0) return config["split"] == 1 && config["prefetch"] == 1 && matmul_simd_fits(device, compute_type, config["tile_m"], config["subgroup"], M, N);
+            if (config["tiled"] == 0) return config["split"] == 1 && config["prefetch"] == 1 && config["narrow"] == 0 && matmul_simd_fits(device, compute_type, config["tile_m"], config["subgroup"], M, N);
             // the tiled kernel has one tile shape and no dot2 form; a split needs K to split, and its z slices
             if (config["tile_m"] != 128 || config["dot2"] != 0 || config["subgroup"] != subgroup_size_options(device)[0]) return false;
             uint32_t split = config["split"];
@@ -655,7 +662,7 @@ at::Tensor dispatch_matmul_simd_shader(
             int64_t batch = std::min(chunk, B - b0);
             at::Tensor partial = partial_for(split, batch);
             dispatch_tuned_shader(device, matmul_tiled_dispatch(ops, tiled_other(config["tiled"]), out, partial, has_bias, activation, alpha, beta,
-                split, config["prefetch"], b0, batch));
+                split, config["prefetch"], config["narrow"], b0, batch));
             out.narrow(0, b0, batch).copy_(finish_split(partial, b0, batch));
         }
         return finish_matmul_output(out, shape);

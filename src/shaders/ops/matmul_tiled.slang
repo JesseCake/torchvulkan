@@ -26,8 +26,12 @@ static const uint TT_ELEM = TILED_BF16 == 1 ? 2 : 4; // bytes per element
 [[vk::constant_id(16)]] const uint TILED_A_SCALAR = 0;
 [[vk::constant_id(17)]] const uint TILED_B_SCALAR = 0;
 
+// a narrow tile, 128 x 32 (each thread 8 rows by one run of 4 columns), for products with few columns (a LoRA's rank)
+[[vk::constant_id(18)]] const uint TILED_NARROW = 0;
+
 static const uint TT_M = 128;
-static const uint TT_N = 128;
+static const uint TT_N = TILED_NARROW == 1 ? 32 : 128;
+static const uint TT_RUNS = TT_N / 32; // runs of 4 columns per thread (4, or 1 when narrow)
 static const uint TT_K = 16;
 static const uint TT_ROW = 128 + 4; // words per K row of sA and sB
 static const uint TT_THREADS = 128;
@@ -89,16 +93,19 @@ struct Operand
     uint limit;    // M or N
     bool k_contiguous;
     bool scalar;   // load element by element (TILED_A_SCALAR / TILED_B_SCALAR)
+    uint items;    // 4-element loads per thread: TT_ITEMS, or one for a narrow tile's B
+    uint per_row;  // MN-contiguous: loads per K row of the tile (32, or 8 for a narrow tile's B)
     uint4 r[TT_ITEMS];
 
     [mutating] void fetch(uint t, uint k0, uint K)
     {
         [unroll] for (uint p = 0; p < TT_ITEMS; p++)
         {
+            if (p >= items) continue;
             uint item = t + p * TT_THREADS;
             uint mn, k;
             if (k_contiguous) { mn = first + item / 4; k = k0 + 4 * (item % 4); }
-            else { k = k0 + item / 32; mn = first + 4 * (item % 32); }
+            else { k = k0 + item / per_row; mn = first + 4 * (item % per_row); }
             // load unconditionally from a clamped address and select after: a load under a branch makes the
             // compiler wait for it at the branch's end, which serialises the tile's loads and defeats the prefetch
             if (scalar)
@@ -122,6 +129,7 @@ struct Operand
     {
         [unroll] for (uint p = 0; p < TT_ITEMS; p++)
         {
+            if (p >= items) continue;
             uint item = t + p * TT_THREADS;
             if (k_contiguous)
             {
@@ -135,7 +143,7 @@ struct Operand
             }
             else
             {
-                uint at = (item / 32) * (TT_ROW / 4) + item % 32;
+                uint at = (item / per_row) * (TT_ROW / 4) + item % per_row;
                 if (is_a) tA[at] = r[p];
                 else tB[at] = r[p];
             }
@@ -164,7 +172,11 @@ void matmul_tiled_main<T : ITorchVulkan>( // built for float32 and bfloat16; T m
     a.first = m0;
     a.limit = pcs.M;
     a.scalar = TILED_A_SCALAR == 1;
+    a.items = TT_ITEMS;
+    a.per_row = 32;
     b.scalar = TILED_B_SCALAR == 1;
+    b.items = TT_N * TT_K / 4 / TT_THREADS;
+    b.per_row = TT_N / 4;
     b.base = pcs.tensor_b + uint64_t(batch) * pcs.strides_B.batch * TT_ELEM;
     b.k_contiguous = B_KMAJOR == 1;
     b.along = b.k_contiguous ? pcs.strides_B.col : pcs.strides_B.row;
@@ -205,12 +217,13 @@ void matmul_tiled_main<T : ITorchVulkan>( // built for float32 and bfloat16; T m
             }
             [ForceUnroll] for (int v = 0; v < 4; v++)
             {
+                if (v >= TT_RUNS) continue;
                 float4 x = bit_cast<float4>(tB[b_base + k * (TT_ROW / 4) + v * 8]);
                 bv[4 * v] = x.x; bv[4 * v + 1] = x.y; bv[4 * v + 2] = x.z; bv[4 * v + 3] = x.w;
             }
             [ForceUnroll] for (int i = 0; i < 8; i++)
             {
-                [ForceUnroll] for (int j = 0; j < 16; j++) acc[i][j] = fma(av[i], bv[j], acc[i][j]);
+                [ForceUnroll] for (int j = 0; j < 16; j++) if (j < 4 * TT_RUNS) acc[i][j] = fma(av[i], bv[j], acc[i][j]);
             }
         }
 
@@ -231,6 +244,7 @@ void matmul_tiled_main<T : ITorchVulkan>( // built for float32 and bfloat16; T m
         if (row >= pcs.M) continue;
         [ForceUnroll] for (int j = 0; j < 16; j++)
         {
+            if (j >= 4 * TT_RUNS) continue;
             uint col = n0 + 32 * (j / 4) + 4 * li.x + j % 4;
             if (col >= pcs.N) continue;
             if (SPLIT_K > 1)
@@ -348,7 +362,7 @@ void matmul_tiled_half_main<T : ITorchVulkan>( // built for float16 only
 {
     uint batch = wg.z / SPLIT_K;
     uint split = wg.z % SPLIT_K;
-    uint m0 = wg.y * TT_M, n0 = wg.x * TT_N;
+    uint m0 = wg.y * TT_M, n0 = wg.x * 128;
     uint t = li.y * 8 + li.x;
     uint k_begin = SPLIT_K > 1 ? split * pcs.k_split : 0;
     uint k_end = SPLIT_K > 1 ? min(pcs.K, k_begin + pcs.k_split) : pcs.K;
