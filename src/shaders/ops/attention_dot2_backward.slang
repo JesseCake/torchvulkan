@@ -11,12 +11,14 @@ import helpers.dot2;
 // Q: Q Kᵀ and dO Vᵀ), P = exp(S scale - lse), dS = P (dP - delta), then P and dS, rounded to float16 pairs along the
 // streamed axis, times the streamed block in pairs along it: dV += Pᵀ dO, dK += dSᵀ Q (KV) or dQ += dS K (Q).
 //
-// Thread t = 8 ty + tx owns items 2 ty, 2 ty + 1 of the 32 and streamed items 2 tx, 2 tx + 1 of a block's scores, and
-// output columns tx * 4 + 32 (j / 4) + j % 4 (while tx + 8 (j / 4) < D / 4). Shared memory: the own items as rows of D pairs (fixed), the
+// Thread t = 8 ty + tx owns items 2 ty, 2 ty + 1 of the 32 and streamed items tx + 8 e (e < BLK / 8) of a block's
+// scores (streamed items pair as p, p + BLK / 2 in the float16 pairs of the products), and output columns
+// tx * 4 + 32 (j / 4) + j % 4 (while tx + 8 (j / 4) < D / 4), or D / 8 contiguous ones where D isn't a multiple of 32. Shared memory: the own items as rows of D pairs (fixed), the
 // streamed block as rows of D pairs for the scores, so a thread reads 4 D pairs of an item at once, and then, in the
 // same space, as [item pair][D] for the products; P and dS as [item pair][own item]. The inputs are contiguous
 // [B, H, rows, D]; rows past the end read the last row and get no weight. Arrays and loops are sized for D_MAX with the
 // head size as a guard (see attention_dot2.slang).
+
 
 [[vk::constant_id(0)]] const uint GROUP = 1;
 [[vk::constant_id(1)]] const uint HEAD = 128;
@@ -29,6 +31,7 @@ static const uint D = HEAD;
 static const uint DP = D / 2;
 static const uint OWN = 32;
 static const uint BLK = 16; // streamed items per block
+static const uint SPT = BLK / 8; // streamed items per thread in the scores
 static const uint WGT = 128;
 static const uint OC_MAX = D_MAX / 8; // output columns per thread
 // output columns per thread: runs of 4, 32 apart, when D is a multiple of 32 (every column used, reads free of bank
@@ -38,12 +41,12 @@ static const uint CPL = CONTIG ? D / 8 : 4 * ((D + 31) / 32);
 static const uint OWN_ITEMS_MAX = OWN * (D_MAX / 8) / WGT; // 8-half runs per thread
 static const uint OWN_ITEMS = (OWN * (D / 8) + WGT - 1) / WGT;
 static const uint RUNS = D / 8; // 8-half runs per row
-// rows padded by 4 words: 16-byte aligned, and rows read together land on different banks
-static const uint ROW_DP = DP + 4;
+// rows of D pairs padded to an odd number of 16-byte runs: the 8 lanes reading 8 rows hit different banks
+static const uint ROW_DP = DP + ((DP / 4) % 2 == 0 ? 4 : 8);
 static const uint ROW_OWN = OWN + 4;
 static const uint ROW_D = D + 4;
-static const uint OWN_WORDS = OWN * (D_MAX / 2 + 4);
-static const uint BLK_WORDS = BLK * (D_MAX / 2 + 4) > (BLK / 2) * (D_MAX + 4) ? BLK * (D_MAX / 2 + 4) : (BLK / 2) * (D_MAX + 4);
+static const uint OWN_WORDS = OWN * (D_MAX / 2 + 8);
+static const uint BLK_WORDS = BLK * (D_MAX / 2 + 8) > (BLK / 2) * (D_MAX + 4) ? BLK * (D_MAX / 2 + 8) : (BLK / 2) * (D_MAX + 4);
 static const uint PS_WORDS = (BLK / 2) * ROW_OWN;
 
 static groupshared uint4 sOwnA[OWN_WORDS / 4]; // KV: K, Q: Q
@@ -185,22 +188,22 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
         if (loader)
         {
             uint f0 = first_blk * BLK;
-            ra0 = loadRun(blk_a, min(f0 + 2 * lp, blk_len - 1), lrun);
-            ra1 = loadRun(blk_a, min(f0 + 2 * lp + 1, blk_len - 1), lrun);
-            rb0 = loadRun(blk_b, min(f0 + 2 * lp, blk_len - 1), lrun);
-            rb1 = loadRun(blk_b, min(f0 + 2 * lp + 1, blk_len - 1), lrun);
+            ra0 = loadRun(blk_a, min(f0 + lp, blk_len - 1), lrun);
+            ra1 = loadRun(blk_a, min(f0 + lp + BLK / 2, blk_len - 1), lrun);
+            rb0 = loadRun(blk_b, min(f0 + lp, blk_len - 1), lrun);
+            rb1 = loadRun(blk_b, min(f0 + lp + BLK / 2, blk_len - 1), lrun);
         }
 
         for (uint blk = first_blk; blk < blocks; blk++)
         {
             uint c0 = blk * BLK;
             // KV: the streamed rows' lse and delta, loaded before the scores so their latency is hidden
-            float blk_lse[2], blk_delta[2];
+            float blk_lse[SPT], blk_delta[SPT];
             if (KV)
             {
-                [ForceUnroll] for (uint e = 0; e < 2; e++)
+                [ForceUnroll] for (uint e = 0; e < SPT; e++)
                 {
-                    uint row = min(c0 + 2 * tx + e, L - 1);
+                    uint row = min(c0 + tx + 8 * e, L - 1);
                     blk_lse[e] = ((float*)pcs.lse)[stats + row] * LOG2E;
                     blk_delta[e] = ((float*)pcs.delta)[stats + row];
                 }
@@ -208,37 +211,40 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             GroupMemoryBarrierWithGroupSync(); // the previous block's item pairs are no longer read
             if (loader)
             {
-                stashRow(false, true, 2 * lp, lrun, ra0);
-                stashRow(false, true, 2 * lp + 1, lrun, ra1);
-                stashRow(false, false, 2 * lp, lrun, rb0);
-                stashRow(false, false, 2 * lp + 1, lrun, rb1);
+                stashRow(false, true, lp, lrun, ra0);
+                stashRow(false, true, lp + BLK / 2, lrun, ra1);
+                stashRow(false, false, lp, lrun, rb0);
+                stashRow(false, false, lp + BLK / 2, lrun, rb1);
             }
             GroupMemoryBarrierWithGroupSync();
 
-            // S and dP for own items 2 ty + o and streamed items 2 tx + e
-            float s[2][2], dp[2][2];
+            // S and dP for own items 2 ty + o and streamed items tx + 8 e
+            float s[2][SPT], dp[2][SPT];
             [ForceUnroll] for (uint o = 0; o < 2; o++)
             {
-                [ForceUnroll] for (uint e = 0; e < 2; e++) { s[o][e] = 0.0; dp[o][e] = 0.0; }
+                [ForceUnroll] for (uint e = 0; e < SPT; e++) { s[o][e] = 0.0; dp[o][e] = 0.0; }
             }
             // 4 D pairs of each item per read; as indices a base plus a run, so one running address per row
             uint own_row = (2 * ty) * (ROW_DP / 4);
-            uint blk_row = (2 * tx) * (ROW_DP / 4);
+            uint blk_row = tx * (ROW_DP / 4);
             [loop] for (uint r = 0; r < DP / 4; r++)
             {
-                uint4 oa[2], ob[2], ba[2], bb[2];
+                uint4 oa[2], ob[2], ba[SPT], bb[SPT];
                 [ForceUnroll] for (uint u = 0; u < 2; u++)
                 {
                     oa[u] = sOwnA[own_row + u * (ROW_DP / 4) + r];
                     ob[u] = sOwnB[own_row + u * (ROW_DP / 4) + r];
-                    ba[u] = sBlkA[blk_row + u * (ROW_DP / 4) + r];
-                    bb[u] = sBlkB[blk_row + u * (ROW_DP / 4) + r];
+                }
+                [ForceUnroll] for (uint u = 0; u < SPT; u++)
+                {
+                    ba[u] = sBlkA[blk_row + 8 * u * (ROW_DP / 4) + r];
+                    bb[u] = sBlkB[blk_row + 8 * u * (ROW_DP / 4) + r];
                 }
                 [ForceUnroll] for (uint q = 0; q < 4; q++)
                 {
                     [ForceUnroll] for (uint o = 0; o < 2; o++)
                     {
-                        [ForceUnroll] for (uint e = 0; e < 2; e++)
+                        [ForceUnroll] for (uint e = 0; e < SPT; e++)
                         {
                             s[o][e] = P.acc(oa[o][q], ba[e][q], s[o][e]);
                             dp[o][e] = P.acc(ob[o][q], bb[e][q], dp[o][e]);
@@ -248,13 +254,13 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             }
 
             // P and dS; the row's lse and delta are the streamed item's (KV) or the own item's (Q)
-            uint pw[2], dsw[2];
+            uint pw[2][SPT / 2], dsw[2][SPT / 2];
             [ForceUnroll] for (uint o = 0; o < 2; o++)
             {
-                float pv[2], dv[2];
-                [ForceUnroll] for (uint e = 0; e < 2; e++)
+                float pv[SPT], dv[SPT];
+                [ForceUnroll] for (uint e = 0; e < SPT; e++)
                 {
-                    uint item = c0 + 2 * tx + e;
+                    uint item = c0 + tx + 8 * e;
                     float lse = KV ? blk_lse[e] : own_lse[o];
                     float delta = KV ? blk_delta[e] : own_delta[o];
                     uint key = KV ? own0 + 2 * ty + o : item;
@@ -263,18 +269,22 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
                     pv[e] = seen ? exp2(s[o][e] * scale_log2 - lse) : 0.0;
                     dv[e] = pv[e] * (dp[o][e] - delta);
                 }
-                pw[o] = packHalf2(pv[0], pv[1]);
-                dsw[o] = packHalf2(dv[0], dv[1]);
+                [ForceUnroll] for (uint h = 0; h < SPT / 2; h++)
+                {
+                    pw[o][h] = packHalf2(pv[h], pv[h + SPT / 2]);
+                    dsw[o][h] = packHalf2(dv[h], dv[h + SPT / 2]);
+                }
             }
             GroupMemoryBarrierWithGroupSync(); // the D-pair block is no longer read
 
             // P and dS as [streamed pair][own item]; the block as [item pair][D]
+            [ForceUnroll] for (uint h = 0; h < SPT / 2; h++)
             {
-                uint word = tx * ROW_OWN + 2 * ty;
-                sP[word / 4][word % 4] = pw[0];
-                sP[(word + 1) / 4][(word + 1) % 4] = pw[1];
-                sDS[word / 4][word % 4] = dsw[0];
-                sDS[(word + 1) / 4][(word + 1) % 4] = dsw[1];
+                uint word = (tx + 8 * h) * ROW_OWN + 2 * ty;
+                sP[word / 4][word % 4] = pw[0][h];
+                sP[(word + 1) / 4][(word + 1) % 4] = pw[1][h];
+                sDS[word / 4][word % 4] = dsw[0][h];
+                sDS[(word + 1) / 4][(word + 1) % 4] = dsw[1][h];
             }
             if (loader)
             {
@@ -299,10 +309,10 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             if (loader && blk + 1 < blocks)
             {
                 uint n0 = c0 + BLK;
-                ra0 = loadRun(blk_a, min(n0 + 2 * lp, blk_len - 1), lrun);
-                ra1 = loadRun(blk_a, min(n0 + 2 * lp + 1, blk_len - 1), lrun);
-                rb0 = loadRun(blk_b, min(n0 + 2 * lp, blk_len - 1), lrun);
-                rb1 = loadRun(blk_b, min(n0 + 2 * lp + 1, blk_len - 1), lrun);
+                ra0 = loadRun(blk_a, min(n0 + lp, blk_len - 1), lrun);
+                ra1 = loadRun(blk_a, min(n0 + lp + BLK / 2, blk_len - 1), lrun);
+                rb0 = loadRun(blk_b, min(n0 + lp, blk_len - 1), lrun);
+                rb1 = loadRun(blk_b, min(n0 + lp + BLK / 2, blk_len - 1), lrun);
             }
 
             [loop] for (uint sp = 0; sp < BLK / 2; sp++)

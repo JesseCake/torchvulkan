@@ -340,7 +340,7 @@ const uint32_t ATTENTION_DOT2_ROWS = 64;
 const uint32_t ATTENTION_DOT2_THREADS = 128;
 const uint64_t ATTENTION_DOT2_SHARED = 4 * (64 * 68 + 64 * 36 + 16 * 68); // sQ, sKV, sP: must match attention_dot2.slang
 const uint32_t ATTENTION_DOT2_BACKWARD_OWN = 32;
-const uint64_t ATTENTION_DOT2_BACKWARD_SHARED = 4 * (2 * 32 * 68 + 2 * 16 * 68 + 2 * 8 * 36); // must match the shader
+const uint64_t ATTENTION_DOT2_BACKWARD_SHARED = 4 * (2 * 32 * 72 + 2 * 16 * 72 + 2 * 8 * 36); // must match the shader
 
 torchvulkan::Kernel dot2_kernel(AttentionMode mode, const DeviceContext* device)
 {
