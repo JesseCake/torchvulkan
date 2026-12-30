@@ -415,6 +415,32 @@ at::Tensor& cat_out_vulkan(const at::ITensorListRef& tensors_ref, int64_t dim, a
         if (format.has_value() && *format != at::MemoryFormat::Contiguous) out.resize_(shape, *format);
     }
     at::assert_no_internal_overlap(out);
+    // along dim 0, contiguous inputs lying back to back in one storage (stack of unbind's views, say) are one range
+    // of memory: one copy instead of one per input
+    if (d == 0 && out.is_contiguous()) {
+        const at::Tensor* prev = nullptr;
+        bool adjacent = true;
+        int64_t total = 0;
+        for (const at::Tensor& t : tensors) {
+            if (skipped(t) || t.numel() == 0) continue;
+            if (!t.is_contiguous() || t.scalar_type() != out.scalar_type() ||
+                (prev && (!t.storage().is_alias_of(prev->storage()) ||
+                          t.storage_offset() != prev->storage_offset() + prev->numel()))) {
+                adjacent = false;
+                break;
+            }
+            prev = &t;
+            total += t.numel();
+        }
+        if (adjacent && prev && total == out.numel()) {
+            const at::Tensor* first = nullptr;
+            for (const at::Tensor& t : tensors) {
+                if (!skipped(t) && t.numel() > 0) { first = &t; break; }
+            }
+            out.view({-1}).copy_(first->as_strided({total}, {1}, first->storage_offset()));
+            return out;
+        }
+    }
     int64_t offset = 0;
     for (const at::Tensor& t : tensors) {
         if (skipped(t) || t.size(d) == 0) continue;
