@@ -330,7 +330,7 @@ std::array<uint32_t, 3> attention_grid(AttentionMode mode, const Attention& a, c
     };
 }
 
-// attention_dot2.slang: float16, head size 64 or 128, no bias (causal or not), workgroups of 128 threads (subgroups of 32 or
+// attention_dot2.slang: float16, head size a multiple of 8 up to 128, no bias (causal or not), workgroups of 128 threads (subgroups of 32 or
 // 64) over 64 query rows and 32-key blocks. Its pair dot products are OpFDot2MixAcc32VALVE where the device exposes
 // VK_VALVE_shader_mixed_float_dot_product, else plain float math, which AMD's Windows compiler turns into
 // v_dot2_f32_f16 where the GPU has it. Elsewhere it's an ordinary candidate: the tuner keeps it only where it's faster.
@@ -353,7 +353,7 @@ torchvulkan::Kernel dot2_kernel(AttentionMode mode, const DeviceContext* device)
 bool dot2_offered(AttentionMode mode, const Attention& a, const at::Tensor& dout, const DeviceContext* device)
 {
     if (a.dtype != at::kHalf || !device->support_float16) return false;
-    if ((a.D != 64 && a.D != 128) || a.Dv != a.D || a.bias.defined()) return false;
+    if (a.D % 8 != 0 || a.D > 128 || a.Dv != a.D || a.bias.defined()) return false;
     // keys past S are masked before scaling, which takes a positive scale; and a block of keys is read before the loop
     if (!(a.scale > 0) || a.L == 0 || a.S == 0) return false;
     // a row's 8 lanes share a subgroup at 32 or 64 lanes; where both run, the tuner picks

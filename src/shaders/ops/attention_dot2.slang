@@ -4,7 +4,7 @@ __exported import core.dtype;
 import helpers.attention;
 import helpers.dot2;
 
-// float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD), head size 64 or 128 (HEAD), no bias,
+// float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD), head size a multiple of 8 up to 128 (HEAD), no bias,
 // optionally causal. One workgroup of 128 threads takes 64 query rows of one head and walks the keys in blocks of BC:
 // S = Q Kᵀ over D / 2 pairs of D, an online softmax in the exp2 domain, O += P V over BC / 2 pairs of keys.
 //
@@ -34,9 +34,9 @@ static const uint OC_MAX = D_MAX / 8; // output columns per thread
 static const uint Q_ITEMS_MAX = BR * (D_MAX / 8) / WGT; // 8-half runs per thread
 static const uint K_ITEMS_MAX = BC * (D_MAX / 8) / WGT;
 static const uint V_ITEMS_MAX = KP * (D_MAX / 4) / WGT; // 4 dims of a key pair per item
-static const uint Q_ITEMS = BR * (D / 8) / WGT;
-static const uint K_ITEMS = BC * (D / 8) / WGT;
-static const uint V_ITEMS = KP * (D / 4) / WGT;
+static const uint Q_ITEMS = (BR * (D / 8) + WGT - 1) / WGT;
+static const uint K_ITEMS = (BC * (D / 8) + WGT - 1) / WGT;
+static const uint V_ITEMS = (KP * (D / 4) + WGT - 1) / WGT;
 static const uint V_RUNS = D / 4; // V items per key pair
 // pair rows padded by 4 words: 16-byte aligned, and the transposing stores spread over the banks
 static const uint ROWQ = BR + 4;
@@ -149,12 +149,12 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
     [ForceUnroll] for (uint p = 0; p < Q_ITEMS_MAX; p++)
     {
         uint item = t + p * WGT;
-        if (p < Q_ITEMS) stashQ(item % BR, item / BR, loadRun(q_base, pcs.q_row, min(row0 + item % BR, L - 1), item / BR));
+        if (p < Q_ITEMS && item < BR * (D / 8)) stashQ(item % BR, item / BR, loadRun(q_base, pcs.q_row, min(row0 + item % BR, L - 1), item / BR));
     }
     [ForceUnroll] for (uint p = 0; p < K_ITEMS_MAX; p++)
     {
         uint item = t + p * WGT;
-        if (p < K_ITEMS) stashK(item % BC, item / BC, loadRun(k_base, pcs.k_row, min(item % BC, S - 1), item / BC));
+        if (p < K_ITEMS && item < BC * (D / 8)) stashK(item % BC, item / BC, loadRun(k_base, pcs.k_row, min(item % BC, S - 1), item / BC));
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -181,7 +181,7 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             uint item = t + p * WGT;
             uint key = c0 + 2 * (item / V_RUNS);
             uint64_t col = uint64_t((item % V_RUNS) * 4) * 2;
-            if (p < V_ITEMS)
+            if (p < V_ITEMS && item < KP * V_RUNS)
             {
                 vr[2 * p] = loadAligned<8>((uint2*)(v_base + uint64_t(min(key, S - 1)) * pcs.v_row * 2 + col));
                 vr[2 * p + 1] = loadAligned<8>((uint2*)(v_base + uint64_t(min(key + 1, S - 1)) * pcs.v_row * 2 + col));
@@ -253,7 +253,7 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             {
                 [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
                 {
-                    if (j < D / 8) o[i][j] *= alpha;
+                    if (j < 4 * ((D + 31) / 32)) o[i][j] *= alpha;
                 }
             }
         }
@@ -268,7 +268,7 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
         [ForceUnroll] for (uint p = 0; p < V_ITEMS_MAX; p++)
         {
             uint item = t + p * WGT;
-            if (p < V_ITEMS) sKV[(item / V_RUNS) * (ROWV / 4) + item % V_RUNS] = packPairs(vr[2 * p], vr[2 * p + 1]);
+            if (p < V_ITEMS && item < KP * V_RUNS) sKV[(item / V_RUNS) * (ROWV / 4) + item % V_RUNS] = packPairs(vr[2 * p], vr[2 * p + 1]);
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -279,7 +279,7 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             [ForceUnroll] for (uint p = 0; p < K_ITEMS_MAX; p++)
             {
                 uint item = t + p * WGT;
-                if (p < K_ITEMS) kr[p] = loadRun(k_base, pcs.k_row, min(c0 + BC + item % BC, S - 1), item / BC);
+                if (p < K_ITEMS && item < BC * (D / 8)) kr[p] = loadRun(k_base, pcs.k_row, min(c0 + BC + item % BC, S - 1), item / BC);
             }
         }
 
@@ -289,7 +289,7 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             uint vb[OC_MAX];
             [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
             {
-                if (jj < D / 32)
+                if (jj < (D + 31) / 32) // a spare chunk past D reads in-bounds words and is never stored
                 {
                     uint4 x = sKV[kp * (ROWV / 4) + tx + 8 * jj];
                     vb[4 * jj] = x.x; vb[4 * jj + 1] = x.y; vb[4 * jj + 2] = x.z; vb[4 * jj + 3] = x.w;
@@ -299,7 +299,7 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             {
                 [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
                 {
-                    if (j < D / 8) o[i][j] = P.acc(pa[i], vb[j], o[i][j]);
+                    if (j < 4 * ((D + 31) / 32)) o[i][j] = P.acc(pa[i], vb[j], o[i][j]);
                 }
             }
         }
@@ -310,7 +310,7 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             [ForceUnroll] for (uint p = 0; p < K_ITEMS_MAX; p++)
             {
                 uint item = t + p * WGT;
-                if (p < K_ITEMS) stashK(item % BC, item / BC, kr[p]);
+                if (p < K_ITEMS && item < BC * (D / 8)) stashK(item % BC, item / BC, kr[p]);
             }
             GroupMemoryBarrierWithGroupSync();
         }
@@ -327,7 +327,7 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             uint64_t out = pcs.out + (uint64_t(b * pcs.out_batch + h * pcs.out_head) + uint64_t(row) * pcs.out_row) * 2;
             [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
             {
-                if (jj >= D / 32) continue;
+                if (tx + 8 * jj >= D / 4) continue;
                 uint col = tx * 4 + 32 * jj;
                 // rounded to nearest, as every float16 store is (the conversion's own rounding is the driver's)
                 uint2 w = uint2(halfBitsFromFloat(o[i][4 * jj] * inv) | (halfBitsFromFloat(o[i][4 * jj + 1] * inv) << 16),

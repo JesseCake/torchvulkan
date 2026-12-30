@@ -4,7 +4,7 @@ __exported import core.dtype;
 import helpers.attention;
 import helpers.dot2;
 
-// float16 attention backward on packed dot products (v_dot2_f32_f16 on AMD), head size 64 or 128, no bias, optionally
+// float16 attention backward on packed dot products (v_dot2_f32_f16 on AMD), head size a multiple of 8 up to 128, no bias, optionally
 // causal, from the forward's logsumexp and delta = rowsum(dO O). MODE 1 (dK, dV): a workgroup owns 32 keys of a key head
 // and streams the rows of its query heads 16 at a time. MODE 2 (dQ): a workgroup owns 32 query rows and streams the keys
 // 16 at a time. For each streamed block: S = own . stream and dP = own' . stream' over D pairs (KV: K Qᵀ and V dOᵀ;
@@ -12,7 +12,7 @@ import helpers.dot2;
 // streamed axis, times the streamed block in pairs along it: dV += Pᵀ dO, dK += dSᵀ Q (KV) or dQ += dS K (Q).
 //
 // Thread t = 8 ty + tx owns items 2 ty, 2 ty + 1 of the 32 and streamed items 2 tx, 2 tx + 1 of a block's scores, and
-// output columns tx * 4 + 32 (j / 4) + j % 4 (j < D / 8). Shared memory: the own items as rows of D pairs (fixed), the
+// output columns tx * 4 + 32 (j / 4) + j % 4 (while tx + 8 (j / 4) < D / 4). Shared memory: the own items as rows of D pairs (fixed), the
 // streamed block as rows of D pairs for the scores, so a thread reads 4 D pairs of an item at once, and then, in the
 // same space, as [item pair][D] for the products; P and dS as [item pair][own item]. The inputs are contiguous
 // [B, H, rows, D]; rows past the end read the last row and get no weight. Arrays and loops are sized for D_MAX with the
@@ -32,7 +32,7 @@ static const uint BLK = 16; // streamed items per block
 static const uint WGT = 128;
 static const uint OC_MAX = D_MAX / 8; // output columns per thread
 static const uint OWN_ITEMS_MAX = OWN * (D_MAX / 8) / WGT; // 8-half runs per thread
-static const uint OWN_ITEMS = OWN * (D / 8) / WGT;
+static const uint OWN_ITEMS = (OWN * (D / 8) + WGT - 1) / WGT;
 static const uint RUNS = D / 8; // 8-half runs per row
 // rows padded by 4 words: 16-byte aligned, and rows read together land on different banks
 static const uint ROW_DP = DP + 4;
@@ -130,7 +130,7 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
         [ForceUnroll] for (uint p = 0; p < OWN_ITEMS_MAX; p++)
         {
             uint item = t + p * WGT;
-            if (p < OWN_ITEMS)
+            if (p < OWN_ITEMS && item < OWN * RUNS)
             {
                 uint row = min(own0 + item % OWN, own_len - 1);
                 stashRow(true, true, item % OWN, item / OWN, loadRun(a_base, row, item / OWN));
@@ -307,7 +307,7 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
                 uint ya[OC_MAX], yb[OC_MAX];
                 [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
                 {
-                    if (jj < D / 32)
+                    if (jj < (D + 31) / 32) // a spare chunk past D reads in-bounds words and is never stored
                     {
                         uint4 xa = sBlkA[sp * (ROW_D / 4) + tx + 8 * jj];
                         ya[4 * jj] = xa.x; ya[4 * jj + 1] = xa.y; ya[4 * jj + 2] = xa.z; ya[4 * jj + 3] = xa.w;
@@ -322,7 +322,7 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
                 {
                     [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
                     {
-                        if (j < D / 8)
+                        if (j < 4 * ((D + 31) / 32))
                         {
                             if (KV)
                             {
@@ -349,7 +349,7 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
         uint64_t row_off = (uint64_t(out_head) * own_len + row) * D * 2;
         [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
         {
-            if (jj >= D / 32) continue;
+            if (tx + 8 * jj >= D / 4) continue;
             uint64_t col = uint64_t(tx * 4 + 32 * jj) * 2;
             if (KV)
             {
