@@ -432,9 +432,187 @@ void amp_foreach_non_finite_check_and_unscale_vulkan_(at::TensorList self, at::T
     }
 }
 
+// _foreach_* ops in multi_tensor_foreach_main: one dispatch for a whole list instead of one (or several) per tensor.
+// Op codes match FOREACH_* in multi_tensor.slang.
+enum class ForeachOp : uint32_t { MUL = 0, ADD = 1, LERP = 2, ADDCMUL = 3, SQRT = 4, DIV = 5, ADDCDIV = 6, MUL_TENSOR = 7, SUMSQ = 8, NORM = 9 };
+
+struct ForeachArgs {
+    at::TensorList x, y, z, out;
+    double scalar = 0.0;
+    at::ArrayRef<at::Scalar> scalars;   // one per tensor when not empty
+    const at::Tensor* scalar_tensor = nullptr;
+    at::Tensor* partial = nullptr;      // SUMSQ: filled with a float per chunk
+    std::vector<int64_t>* owners = nullptr; // SUMSQ: the tensor of each chunk
+};
+
+// false (and nothing done) where the lists aren't one dtype of contiguous tensors on one Vulkan device of equal sizes
+bool foreach_multi_tensor(ForeachOp op, const ForeachArgs& a)
+{
+    if (a.x.empty()) return false;
+    const at::Device device_id = a.x[0].device();
+    if (device_id.type() != c10::DeviceType::PrivateUse1) return false;
+    const at::ScalarType dtype = a.x[0].scalar_type();
+    if (!at::isFloatingType(dtype)) return false;
+    DeviceContext* device = get_device_context(a.x[0]);
+    if (!can_dispatch(device, torchvulkan::Kernel::MULTI_TENSOR_FOREACH, dtype)) return false;
+    if (!a.scalars.empty() && a.scalars.size() != a.x.size()) return false;
+    if (a.scalar_tensor && !(a.scalar_tensor->device() == device_id && a.scalar_tensor->scalar_type() == at::kFloat &&
+                             a.scalar_tensor->numel() == 1 && a.scalar_tensor->is_contiguous())) return false;
+    for (at::TensorList list : {a.y, a.z, a.out}) {
+        if (!list.empty() && list.size() != a.x.size()) return false;
+    }
+    for (size_t i = 0; i < a.x.size(); i++) {
+        const int64_t numel = a.x[i].numel();
+        if (!multi_tensor_ok(a.x[i], device_id, dtype)) return false;
+        for (at::TensorList list : {a.y, a.z, a.out}) {
+            if (!list.empty() && (!multi_tensor_ok(list[i], device_id, dtype) || list[i].numel() != numel)) return false;
+        }
+    }
+
+    Bindings io;
+    MultiTensorTable table;
+    for (size_t i = 0; i < a.x.size(); i++) {
+        const uint64_t numel = static_cast<uint64_t>(a.x[i].numel());
+        if (op == ForeachOp::SUMSQ && a.owners) {
+            for (uint64_t first = 0; first < numel; first += MULTI_TENSOR_CHUNK) a.owners->push_back(static_cast<int64_t>(i));
+        }
+        if (numel == 0) continue;
+        bool in_place = op != ForeachOp::SQRT && op != ForeachOp::SUMSQ;
+        float own = a.scalars.empty() ? 0.0f : static_cast<float>(a.scalars[i].toDouble());
+        uint32_t own_bits;
+        std::memcpy(&own_bits, &own, 4);
+        table.add({in_place ? io.write(a.x[i]) : io.read(a.x[i]), a.y.empty() ? 0 : io.read(a.y[i]), a.z.empty() ? 0 : io.read(a.z[i]),
+                   a.out.empty() ? 0 : io.write(a.out[i]), numel, own_bits},
+            numel);
+    }
+    if (op == ForeachOp::SUMSQ) *a.partial = at::empty({static_cast<int64_t>(table.num_chunks())}, a.x[0].options().dtype(at::kFloat));
+    if (table.num_chunks() == 0) return true;
+    at::Tensor entries = upload_words(table.entries.data(), table.entries.size() * 8, device_id);
+    at::Tensor chunks = upload_words(table.chunks.data(), table.chunks.size() * 4, device_id);
+    kernels::MultiTensorForeach::Spec spec{
+        .WG_x = MULTI_TENSOR_WG,
+        .FOREACH_OP = static_cast<uint32_t>(op),
+        .SCALAR_LIST = static_cast<uint32_t>(!a.scalars.empty()),
+    };
+    kernels::MultiTensorForeach::Push push{
+        .table = io.read(entries),
+        .chunks = io.read(chunks),
+        .scalar_tensor = a.scalar_tensor ? io.read(*a.scalar_tensor) : 0,
+        .partial = op == ForeachOp::SUMSQ ? io.write(*a.partial) : 0,
+        .scalar = static_cast<float>(a.scalar),
+        .num_chunks = table.num_chunks(),
+    };
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::MULTI_TENSOR_FOREACH, dtype}, device->default_subgroup_size, spec, push, io,
+        table.num_chunks());
+    return true;
+}
+
+void foreach_mul_scalar_vulkan_(at::TensorList self, const at::Scalar& s)
+{
+    if (!foreach_multi_tensor(ForeachOp::MUL, {.x = self, .scalar = s.toDouble()})) at::native::foreach_tensor_mul_scalar_kernel_slow_(self, s);
+}
+
+void foreach_add_scalar_vulkan_(at::TensorList self, const at::Scalar& s)
+{
+    if (!foreach_multi_tensor(ForeachOp::ADD, {.x = self, .scalar = s.toDouble()})) at::native::foreach_tensor_add_scalar_kernel_slow_(self, s);
+}
+
+void foreach_lerp_scalar_vulkan_(at::TensorList self, at::TensorList end, const at::Scalar& w)
+{
+    if (!foreach_multi_tensor(ForeachOp::LERP, {.x = self, .y = end, .scalar = w.toDouble()})) at::native::foreach_tensor_lerp_list_kernel_slow_(self, end, w);
+}
+
+void foreach_addcmul_scalar_vulkan_(at::TensorList self, at::TensorList t1, at::TensorList t2, const at::Scalar& v)
+{
+    if (!foreach_multi_tensor(ForeachOp::ADDCMUL, {.x = self, .y = t1, .z = t2, .scalar = v.toDouble()})) {
+        at::native::foreach_tensor_addcmul_scalar_slow_(self, t1, t2, v);
+    }
+}
+
+std::vector<at::Tensor> foreach_sqrt_vulkan(at::TensorList self)
+{
+    std::vector<at::Tensor> out;
+    out.reserve(self.size());
+    for (const at::Tensor& t : self) out.push_back(at::empty_like(t, at::MemoryFormat::Contiguous));
+    if (foreach_multi_tensor(ForeachOp::SQRT, {.x = self, .out = out})) return out;
+    return at::native::foreach_tensor_sqrt_slow(self);
+}
+
+void foreach_div_scalarlist_vulkan_(at::TensorList self, at::ArrayRef<at::Scalar> s)
+{
+    if (!foreach_multi_tensor(ForeachOp::DIV, {.x = self, .scalars = s})) at::native::foreach_tensor_div_scalarlist_kernel_slow_(self, s);
+}
+
+void foreach_addcdiv_scalarlist_vulkan_(at::TensorList self, at::TensorList t1, at::TensorList t2, at::ArrayRef<at::Scalar> s)
+{
+    if (!foreach_multi_tensor(ForeachOp::ADDCDIV, {.x = self, .y = t1, .z = t2, .scalars = s})) {
+        at::native::foreach_tensor_addcdiv_scalarlist_slow_(self, t1, t2, s);
+    }
+}
+
+// the 2-norm of each tensor: chunk sums of squares in one dispatch, then a sum per tensor and a square root
+std::vector<at::Tensor> foreach_norm_vulkan(at::TensorList self, const at::Scalar& ord, std::optional<at::ScalarType> dtype)
+{
+    if (ord.toDouble() == 2.0 && !self.empty()) {
+        at::Tensor partial;
+        std::vector<int64_t> owners;
+        if (foreach_multi_tensor(ForeachOp::SUMSQ, {.x = self, .partial = &partial, .owners = &owners})) {
+            const int64_t n = static_cast<int64_t>(self.size());
+            at::Tensor norms = at::empty({n}, partial.options());
+            // one workgroup per tensor sums its chunks' partials (a tensor's chunks are consecutive)
+            DeviceContext* device = get_device_context(norms);
+            Bindings io;
+            MultiTensorTable table;
+            std::vector<uint32_t> per_tensor;
+            int64_t first = 0;
+            for (int64_t i = 0; i < n; i++) {
+                int64_t count = 0;
+                while (first + count < static_cast<int64_t>(owners.size()) && owners[first + count] == i) count++;
+                table.entries.insert(table.entries.end(), {io.read(partial, static_cast<uint64_t>(first) * 4), 0, 0,
+                                                           io.write(norms, static_cast<uint64_t>(i) * 4), static_cast<uint64_t>(count), 0});
+                per_tensor.push_back(static_cast<uint32_t>(i));
+                per_tensor.push_back(0);
+                first += count;
+            }
+            at::Tensor entries = upload_words(table.entries.data(), table.entries.size() * 8, norms.device());
+            at::Tensor chunks = upload_words(per_tensor.data(), per_tensor.size() * 4, norms.device());
+            kernels::MultiTensorForeach::Spec spec{.WG_x = MULTI_TENSOR_WG, .FOREACH_OP = static_cast<uint32_t>(ForeachOp::NORM), .SCALAR_LIST = 0};
+            kernels::MultiTensorForeach::Push push{
+                .table = io.read(entries),
+                .chunks = io.read(chunks),
+                .scalar_tensor = 0,
+                .partial = 0,
+                .scalar = 0.0f,
+                .num_chunks = static_cast<uint32_t>(n),
+            };
+            dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::MULTI_TENSOR_FOREACH, at::kFloat}, device->default_subgroup_size, spec, push, io,
+                static_cast<uint32_t>(n));
+            at::ScalarType out_dtype = dtype.value_or(self[0].scalar_type());
+            return (out_dtype == at::kFloat ? norms : norms.to(out_dtype)).unbind(0);
+        }
+    }
+    return at::native::foreach_tensor_norm_slow(self, ord, dtype);
+}
+
 } // namespace
 
+// binary.cpp's _foreach_mul_.Tensor: the scalar on the device as a float, over a list it can take in one dispatch
+bool torchvulkan::foreach_mul_tensor_multi_(at::TensorList self, const at::Tensor& scalar)
+{
+    if (self.empty() || scalar.numel() != 1) return false;
+    at::Tensor s = scalar.reshape({1}).to(self[0].device(), at::kFloat).contiguous();
+    return foreach_multi_tensor(ForeachOp::MUL_TENSOR, {.x = self, .scalar_tensor = &s});
+}
+
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+    m.impl("_foreach_mul_.Scalar", &foreach_mul_scalar_vulkan_);
+    m.impl("_foreach_add_.Scalar", &foreach_add_scalar_vulkan_);
+    m.impl("_foreach_lerp_.Scalar", &foreach_lerp_scalar_vulkan_);
+    m.impl("_foreach_addcmul_.Scalar", &foreach_addcmul_scalar_vulkan_);
+    m.impl("_foreach_sqrt", &foreach_sqrt_vulkan);
+    m.impl("_foreach_div_.ScalarList", &foreach_div_scalarlist_vulkan_);
+    m.impl("_foreach_addcdiv_.ScalarList", &foreach_addcdiv_scalarlist_vulkan_);
+    m.impl("_foreach_norm.Scalar", &foreach_norm_vulkan);
     m.impl("_amp_foreach_non_finite_check_and_unscale_", &amp_foreach_non_finite_check_and_unscale_vulkan_);
     m.impl("_fused_adam_", &fused_adam_vulkan_);
     m.impl("_fused_adam_.tensor_lr", &fused_adam_tensor_lr_vulkan_);

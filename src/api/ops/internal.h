@@ -69,4 +69,7 @@ at::Tensor copy_vulkan(const at::Tensor& self, const at::Tensor& dst, bool non_b
 // tensor/cast.cpp
 void dispatch_cast_shader(const at::Tensor& src, const at::Tensor& dst);
 
+// optim.cpp: x *= scalar over a whole list in one dispatch; false (nothing done) where the list doesn't qualify
+bool foreach_mul_tensor_multi_(at::TensorList self, const at::Tensor& scalar);
+
 } // namespace torchvulkan

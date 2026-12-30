@@ -306,6 +306,9 @@ KERNELS = [
     Kernel('multi_tensor_adam', 'ops/multi_tensor.slang', [
         Entry('multi_tensor_adam_main', [F32, F16, BF16] + EMULATED_FLOATS),
     ]),
+    Kernel('multi_tensor_foreach', 'ops/multi_tensor.slang', [
+        Entry('multi_tensor_foreach_main', [F32, F16, BF16] + EMULATED_FLOATS),
+    ]),
     Kernel('softmax', 'ops/softmax.slang', [
         Entry('softmax_main', [F32, F16, BF16] + EMULATED_FLOATS, ('vec',)),
     ]),

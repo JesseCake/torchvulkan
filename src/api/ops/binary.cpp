@@ -547,6 +547,7 @@ std::vector<at::Tensor> foreach_mul_tensor_vulkan(at::TensorList tensors, const 
 void foreach_mul_tensor_vulkan_(at::TensorList tensors, const at::Tensor& scalar)
 {
     check_foreach_scalar_tensor(tensors, scalar, /*cpu_ok=*/true);
+    if (torchvulkan::foreach_mul_tensor_multi_(tensors, scalar)) return;
     at::native::foreach_tensor_mul_tensor_kernel_slow_(tensors, scalar);
 }
 
