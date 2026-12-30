@@ -31,6 +31,10 @@ static const uint OWN = 32;
 static const uint BLK = 16; // streamed items per block
 static const uint WGT = 128;
 static const uint OC_MAX = D_MAX / 8; // output columns per thread
+// output columns per thread: runs of 4, 32 apart, when D is a multiple of 32 (every column used, reads free of bank
+// conflicts); otherwise D / 8 contiguous ones, so none is computed past D (strided runs would take 4 ceil(D / 32))
+static const bool CONTIG = D % 32 != 0;
+static const uint CPL = CONTIG ? D / 8 : 4 * ((D + 31) / 32);
 static const uint OWN_ITEMS_MAX = OWN * (D_MAX / 8) / WGT; // 8-half runs per thread
 static const uint OWN_ITEMS = (OWN * (D / 8) + WGT - 1) / WGT;
 static const uint RUNS = D / 8; // 8-half runs per row
@@ -190,6 +194,17 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
         for (uint blk = first_blk; blk < blocks; blk++)
         {
             uint c0 = blk * BLK;
+            // KV: the streamed rows' lse and delta, loaded before the scores so their latency is hidden
+            float blk_lse[2], blk_delta[2];
+            if (KV)
+            {
+                [ForceUnroll] for (uint e = 0; e < 2; e++)
+                {
+                    uint row = min(c0 + 2 * tx + e, L - 1);
+                    blk_lse[e] = ((float*)pcs.lse)[stats + row] * LOG2E;
+                    blk_delta[e] = ((float*)pcs.delta)[stats + row];
+                }
+            }
             GroupMemoryBarrierWithGroupSync(); // the previous block's item pairs are no longer read
             if (loader)
             {
@@ -233,16 +248,6 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             }
 
             // P and dS; the row's lse and delta are the streamed item's (KV) or the own item's (Q)
-            float blk_lse[2], blk_delta[2];
-            if (KV)
-            {
-                [ForceUnroll] for (uint e = 0; e < 2; e++)
-                {
-                    uint row = min(c0 + 2 * tx + e, L - 1);
-                    blk_lse[e] = ((float*)pcs.lse)[stats + row] * LOG2E;
-                    blk_delta[e] = ((float*)pcs.delta)[stats + row];
-                }
-            }
             uint pw[2], dsw[2];
             [ForceUnroll] for (uint o = 0; o < 2; o++)
             {
@@ -305,9 +310,21 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
                 uint2 p2 = readPS(false, sp * ROW_OWN + 2 * ty);
                 uint2 d2 = readPS(true, sp * ROW_OWN + 2 * ty);
                 uint ya[OC_MAX], yb[OC_MAX];
-                [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
+                if (CONTIG)
                 {
-                    if (jj < (D + 31) / 32) // a spare chunk past D reads in-bounds words and is never stored
+                    [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
+                    {
+                        if (j < CPL)
+                        {
+                            uint w = sp * ROW_D + tx * CPL + j;
+                            ya[j] = sBlkA[w / 4][w % 4];
+                            if (KV) yb[j] = sBlkB[w / 4][w % 4];
+                        }
+                    }
+                }
+                else [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
+                {
+                    if (jj < (D + 31) / 32)
                     {
                         uint4 xa = sBlkA[sp * (ROW_D / 4) + tx + 8 * jj];
                         ya[4 * jj] = xa.x; ya[4 * jj + 1] = xa.y; ya[4 * jj + 2] = xa.z; ya[4 * jj + 3] = xa.w;
@@ -322,7 +339,7 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
                 {
                     [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
                     {
-                        if (j < 4 * ((D + 31) / 32))
+                        if (j < CPL)
                         {
                             if (KV)
                             {
@@ -347,6 +364,18 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
         uint row = own0 + 2 * ty + o;
         if (row >= own_len) continue;
         uint64_t row_off = (uint64_t(out_head) * own_len + row) * D * 2;
+        if (CONTIG)
+        {
+            [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
+            {
+                if (j >= CPL) continue;
+                uint64_t at = row_off + uint64_t(tx * CPL + j) * 2;
+                float ga = KV ? acc2[o][j] * pcs.scale : acc1[o][j] * pcs.scale;
+                *(uint16_t*)(pcs.grad_a + at) = uint16_t(halfBitsFromFloat(ga));
+                if (KV) *(uint16_t*)(pcs.grad_b + at) = uint16_t(halfBitsFromFloat(acc1[o][j]));
+            }
+            continue;
+        }
         [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
         {
             if (tx + 8 * jj >= D / 4) continue;
