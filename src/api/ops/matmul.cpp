@@ -566,7 +566,7 @@ at::Tensor dispatch_matmul_simd_shader(
         "torchvulkan [ERROR]: matmul with N = ", N, " needs more column tiles than the device allows.");
 
     const int64_t max_z = limits.maxComputeWorkGroupCount[2];
-    // the tiled kernel's split of K writes float32 partial sums the host adds up: only for a plain product
+    // the tiled kernel's split of K writes float32 partial sums the host adds up, then applies the epilogue
     bool plain = !has_bias && activation == MatmulActivation::NONE && alpha.toDouble() == 1.0;
     // an N-major copy of a K-major B, made once for the tuner's probes and the chosen config's run
     at::Tensor other_n_major;
@@ -577,6 +577,13 @@ at::Tensor dispatch_matmul_simd_shader(
     };
     auto partial_for = [&](uint32_t split, int64_t batch) {
         return split > 1 ? at::empty({batch, static_cast<int64_t>(split), M, N}, out.options().dtype(at::kFloat)) : at::Tensor();
+    };
+    // a split's partial sums added up in float32, then alpha, the bias and the activation, as the kernel's epilogue
+    auto finish_split = [&](const at::Tensor& partial, int64_t b0, int64_t batch) {
+        at::Tensor sum = partial.sum(1);
+        if (alpha.toDouble() != 1.0) sum.mul_(alpha);
+        if (has_bias) sum.add_(ops.bias_b.size(0) == 1 ? ops.bias_b : ops.bias_b.narrow(0, b0, batch), beta);
+        return apply_matmul_activation(sum, activation);
     };
 
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
@@ -601,15 +608,15 @@ at::Tensor dispatch_matmul_simd_shader(
         };
         space.valid = [&](const TuneConfig& config) {
             if (config["tiled"] == 0) return config["split"] == 1 && config["prefetch"] == 1 && matmul_simd_fits(device, compute_type, config["tile_m"], config["subgroup"], M, N);
-            // the tiled kernel has one tile shape and no dot2 form; a split needs a plain product, K to split, and its z slices
+            // the tiled kernel has one tile shape and no dot2 form; a split needs K to split, and its z slices
             if (config["tile_m"] != 128 || config["dot2"] != 0 || config["subgroup"] != subgroup_size_options(device)[0]) return false;
             uint32_t split = config["split"];
-            return split == 1 || (plain && K >= split * 4 * matmul_tiled_k(result_dtype) && std::min(max_z, B) * split <= max_z);
+            return split == 1 || (K >= split * 4 * matmul_tiled_k(result_dtype) && std::min(max_z, B) * split <= max_z);
         };
         return space;
     };
 
-    // what a config costs outside its dispatch: the N-major copy of B, and adding up a split's partial sums
+    // what a config costs outside its dispatch: the N-major copy of B, and adding up a split's partial sums (with the epilogue)
     auto with_extra = [&](const TuneConfig& config, TuneDispatch d) {
         uint32_t tiled = config["tiled"], split = config["split"];
         if (tiled == 2) {
@@ -618,8 +625,9 @@ at::Tensor dispatch_matmul_simd_shader(
         }
         if (split > 1) {
             int64_t batch = std::min(max_z / split, B);
-            d.extra_ns += timed_once_ns(device, {reinterpret_cast<int64_t>(device), 2, batch, split, M, N},
-                [&]() { (void)partial_for(split, batch).sum(1); });
+            d.extra_ns += timed_once_ns(device, {reinterpret_cast<int64_t>(device), 2, batch, split, M, N, has_bias, static_cast<int64_t>(activation),
+                                                    alpha.toDouble() != 1.0},
+                [&]() { (void)finish_split(partial_for(split, batch), 0, batch); });
         }
         return d;
     };
@@ -630,7 +638,7 @@ at::Tensor dispatch_matmul_simd_shader(
     TuneKey problem = matmul_tune_key(ops, M, N, K, B)
                           .add("dot2_unaligned", dot2_unaligned)
                           .add("packed_half", result_dtype == at::kHalf && matmul_packed_half_allowed())
-                          // a split of K is only valid for a plain product, so a choice made for one can't serve a call with an epilogue
+                          // a split's epilogue runs after its sum, so a product with one costs a split more
                           .add("plain", plain);
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype}, problem, make_space,
         [&](const TuneConfig& c) { return with_extra(c, make_dispatch(c, 0, std::min(max_batch / c["split"], B))); });
@@ -641,7 +649,6 @@ at::Tensor dispatch_matmul_simd_shader(
 
     // the batch is the grid's z dimension, so it goes in chunks of the device's limit (over the split's slices)
     const uint32_t split = config["split"];
-    TORCH_CHECK(split == 1 || plain, "torchvulkan [ERROR]: a split-K matmul config was selected for a matmul with an epilogue.");
     const int64_t chunk = max_batch / split;
     if (config["tiled"] != 0 && split > 1) {
         for (int64_t b0 = 0; b0 < B; b0 += chunk) {
@@ -649,7 +656,7 @@ at::Tensor dispatch_matmul_simd_shader(
             at::Tensor partial = partial_for(split, batch);
             dispatch_tuned_shader(device, matmul_tiled_dispatch(ops, tiled_other(config["tiled"]), out, partial, has_bias, activation, alpha, beta,
                 split, config["prefetch"], b0, batch));
-            out.narrow(0, b0, batch).copy_(partial.sum(1));
+            out.narrow(0, b0, batch).copy_(finish_split(partial, b0, batch));
         }
         return finish_matmul_output(out, shape);
     }
