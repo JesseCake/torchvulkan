@@ -10,6 +10,8 @@ import helpers.dot2;
 // 16 at a time. For each streamed block: S = own . stream and dP = own' . stream' over D pairs (KV: K Qᵀ and V dOᵀ;
 // Q: Q Kᵀ and dO Vᵀ), P = exp(S scale - lse), dS = P (dP - delta), then P and dS, rounded to float16 pairs along the
 // streamed axis, times the streamed block in pairs along it: dV += Pᵀ dO, dK += dSᵀ Q (KV) or dQ += dS K (Q).
+// dS is a probability times a gradient, far below float16's range in training, so each block's dS is scaled by a power
+// of two taken from its largest |dS|; the dK and dQ sums stay in the current block's scale until they are stored.
 //
 // Thread t = 8 ty + tx owns items 2 ty, 2 ty + 1 of the 32 and streamed items tx + 8 e (e < BLK / 8) of a block's
 // scores (streamed items pair as p, p + BLK / 2 in the float16 pairs of the products), and output columns
@@ -55,6 +57,16 @@ static groupshared uint4 sBlkA[BLK_WORDS / 4]; // KV: Q, Q: K (rows, then item p
 static groupshared uint4 sBlkB[BLK_WORDS / 4]; // KV: dO, Q: V (rows; KV: then item pairs)
 static groupshared uint4 sP[PS_WORDS / 4];
 static groupshared uint4 sDS[PS_WORDS / 4];
+static groupshared uint sMaxDS; // bits of the block's largest |dS|
+
+// the power of two that brings the largest |dS| to [2^13, 2^14); bounded so sums rescaled between blocks stay finite
+int blockScale(uint max_bits)
+{
+    if (max_bits == 0 || max_bits >= 0x7f800000) return 0;
+    return clamp(13 - (int(max_bits >> 23) - 127), -40, 40);
+}
+
+float pow2(int e) { return asfloat(uint(127 + e) << 23); }
 
 uint4 packPairs(uint2 r0, uint2 r1)
 {
@@ -152,6 +164,9 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
     {
         [ForceUnroll] for (uint j = 0; j < OC_MAX; j++) { acc1[o][j] = 0.0; acc2[o][j] = 0.0; }
     }
+
+    int ds_exp = 0; // the dS sums (KV: acc2, Q: acc1) hold 2^ds_exp times their value
+    if (t == 0) sMaxDS = 0;
 
     // Q mode: lse and delta of the own rows, fixed
     float own_lse[2], own_delta[2];
@@ -254,10 +269,10 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             }
 
             // P and dS; the row's lse and delta are the streamed item's (KV) or the own item's (Q)
-            uint pw[2][SPT / 2], dsw[2][SPT / 2];
+            float ps[2][SPT], dss[2][SPT];
+            uint max_ds = 0;
             [ForceUnroll] for (uint o = 0; o < 2; o++)
             {
-                float pv[SPT], dv[SPT];
                 [ForceUnroll] for (uint e = 0; e < SPT; e++)
                 {
                     uint item = c0 + tx + 8 * e;
@@ -266,16 +281,34 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
                     uint key = KV ? own0 + 2 * ty + o : item;
                     uint row = KV ? item : own0 + 2 * ty + o;
                     bool seen = item < blk_len && (CAUSAL == 0 || key <= row);
-                    pv[e] = seen ? exp2(s[o][e] * scale_log2 - lse) : 0.0;
-                    dv[e] = pv[e] * (dp[o][e] - delta);
-                }
-                [ForceUnroll] for (uint h = 0; h < SPT / 2; h++)
-                {
-                    pw[o][h] = packHalf2(pv[h], pv[h + SPT / 2]);
-                    dsw[o][h] = packHalf2(dv[h], dv[h + SPT / 2]);
+                    ps[o][e] = seen ? exp2(s[o][e] * scale_log2 - lse) : 0.0;
+                    dss[o][e] = seen ? ps[o][e] * (dp[o][e] - delta) : 0.0;
+                    max_ds = max(max_ds, asuint(dss[o][e]) & 0x7fffffffu);
                 }
             }
-            GroupMemoryBarrierWithGroupSync(); // the D-pair block is no longer read
+            InterlockedMax(sMaxDS, max_ds);
+            GroupMemoryBarrierWithGroupSync(); // the D-pair block is no longer read, and sMaxDS is complete
+
+            int block_exp = blockScale(sMaxDS);
+            float up = pow2(block_exp), rescale = pow2(block_exp - ds_exp);
+            ds_exp = block_exp;
+            [ForceUnroll] for (uint o = 0; o < 2; o++)
+            {
+                [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
+                {
+                    if (KV) acc2[o][j] *= rescale;
+                    else acc1[o][j] *= rescale;
+                }
+            }
+            uint pw[2][SPT / 2], dsw[2][SPT / 2];
+            [ForceUnroll] for (uint o = 0; o < 2; o++)
+            {
+                [ForceUnroll] for (uint h = 0; h < SPT / 2; h++)
+                {
+                    pw[o][h] = packHalf2(ps[o][h], ps[o][h + SPT / 2]);
+                    dsw[o][h] = packHalf2(dss[o][h] * up, dss[o][h + SPT / 2] * up);
+                }
+            }
 
             // P and dS as [streamed pair][own item]; the block as [item pair][D]
             [ForceUnroll] for (uint h = 0; h < SPT / 2; h++)
@@ -305,6 +338,7 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             }
             GroupMemoryBarrierWithGroupSync();
 
+            if (t == 0) sMaxDS = 0; // read above, next written two barriers on
             // the next block into registers while this one is multiplied
             if (loader && blk + 1 < blocks)
             {
@@ -368,6 +402,7 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
     }
 
     // KV: grad_a = dK (scaled), grad_b = dV; Q: grad_a = dQ (scaled)
+    float out_scale = pcs.scale * pow2(-ds_exp);
     uint out_head = KV ? (b * hk + head) : (b * hq + head);
     [ForceUnroll] for (uint o = 0; o < 2; o++)
     {
@@ -380,7 +415,7 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             {
                 if (j >= CPL) continue;
                 uint64_t at = row_off + uint64_t(tx * CPL + j) * 2;
-                float ga = KV ? acc2[o][j] * pcs.scale : acc1[o][j] * pcs.scale;
+                float ga = KV ? acc2[o][j] * out_scale : acc1[o][j] * out_scale;
                 *(uint16_t*)(pcs.grad_a + at) = uint16_t(halfBitsFromFloat(ga));
                 if (KV) *(uint16_t*)(pcs.grad_b + at) = uint16_t(halfBitsFromFloat(acc1[o][j]));
             }
@@ -393,16 +428,16 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             if (KV)
             {
                 *(uint2*)(pcs.grad_a + row_off + col) = uint2(
-                    packHalf2(acc2[o][4 * jj] * pcs.scale, acc2[o][4 * jj + 1] * pcs.scale),
-                    packHalf2(acc2[o][4 * jj + 2] * pcs.scale, acc2[o][4 * jj + 3] * pcs.scale));
+                    packHalf2(acc2[o][4 * jj] * out_scale, acc2[o][4 * jj + 1] * out_scale),
+                    packHalf2(acc2[o][4 * jj + 2] * out_scale, acc2[o][4 * jj + 3] * out_scale));
                 *(uint2*)(pcs.grad_b + row_off + col) = uint2(
                     packHalf2(acc1[o][4 * jj], acc1[o][4 * jj + 1]), packHalf2(acc1[o][4 * jj + 2], acc1[o][4 * jj + 3]));
             }
             else
             {
                 *(uint2*)(pcs.grad_a + row_off + col) = uint2(
-                    packHalf2(acc1[o][4 * jj] * pcs.scale, acc1[o][4 * jj + 1] * pcs.scale),
-                    packHalf2(acc1[o][4 * jj + 2] * pcs.scale, acc1[o][4 * jj + 3] * pcs.scale));
+                    packHalf2(acc1[o][4 * jj] * out_scale, acc1[o][4 * jj + 1] * out_scale),
+                    packHalf2(acc1[o][4 * jj + 2] * out_scale, acc1[o][4 * jj + 3] * out_scale));
             }
         }
     }

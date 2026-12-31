@@ -558,5 +558,38 @@ def run_script(source, env=None):
                           env={**os.environ, **(env or {})}, timeout=300)
 
 
+
+def relative_error(actual, expected):
+    return ((actual.float().cpu() - expected).norm() / expected.norm()).item()
+
+
+@pytest.mark.parametrize("scale", [1.0, 6e-5, 5e-6])
+def test_float16_matmul_keeps_small_operands(scale):
+    """products of gradient-sized float16 operands must not round to zero before they are summed"""
+    g = torch.Generator().manual_seed(0)
+    a = (torch.randn(8192, 320, generator=g) * scale).half()  # large enough for the packed-half kernel
+    b = (torch.randn(320, 320, generator=g) * 0.05).half()
+    # what rounding the exact product to float16 costs, plus the reduced-precision sums' own rounding
+    exact = a.float() @ b.float()
+    limit = 2 * relative_error(exact.half(), exact) + 2e-3
+    assert relative_error(a.to("vulkan") @ b.to("vulkan"), exact) < limit
+
+
+@pytest.mark.parametrize("scale", [1.0, 6e-5])
+def test_float16_attention_backward_keeps_small_gradients(scale):
+    """a probability times a gradient is far below float16's range, and dQ and dK are sums of such products"""
+    g = torch.Generator().manual_seed(0)
+    qkv = [(torch.randn(1, 4, 2048, 40, generator=g) * s).half() for s in (0.5, 0.5, 1.0)]
+    dout = (torch.randn(1, 4, 2048, 40, generator=g) * scale).half()
+
+    def grads(device, dtype):
+        leaves = [t.to(device, dtype).requires_grad_() for t in qkv]
+        out = torch.nn.functional.scaled_dot_product_attention(*leaves)
+        return torch.autograd.grad(out, leaves, dout.to(device, dtype))
+
+    for actual, exact in zip(grads("vulkan", torch.float16), grads("cpu", torch.float32)):
+        assert relative_error(actual, exact) < 2 * relative_error(exact.half(), exact) + 2e-3
+
+
 if __name__ == '__main__':
     run_tests()

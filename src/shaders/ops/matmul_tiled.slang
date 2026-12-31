@@ -266,7 +266,8 @@ void matmul_tiled_main<T : ITorchVulkan>( // built for float32 and bfloat16; T m
 // staged as half pairs: a K row of hA holds words (row 2i, row 2i + 1), of hB words (col 2j, col 2j + 1). Products and
 // TH_FLUSH-term partial sums are rounded to half; every TH_FLUSH k steps the partial sums are added to float32
 // accumulators, so a long K keeps float32 accumulation. The host offers this kernel only when the caller allows
-// reduced-precision float16 matmuls.
+// reduced-precision float16 matmuls. Products of small operands (gradients) would land in the half subnormals or at
+// zero, so each K tile scales A by a power of two taken from the tile's largest |A| and |B| (exact), divided out in float32.
 //
 // Loads are 16 bytes (8 halves): each operand's contiguous dim and other strides are multiples of 8 elements.
 
@@ -279,6 +280,22 @@ static const uint TH_FLUSH = 16;
 
 static groupshared uint4 hA[TH_K * TH_ROW / 4];
 static groupshared uint4 hB[TH_K * TH_ROW / 4];
+// largest |half| bits of A (.x) and B (.y) in a K tile; two slots, one cleared while the other is read
+static groupshared uint hMax[4];
+
+uint maxHalfBits(uint4 v, uint m)
+{
+    uint4 x = max(v & 0x7fffu, (v >> 16) & 0x7fffu);
+    return max(m, max(max(x.x, x.y), max(x.z, x.w)));
+}
+
+// the power of two for A: |A| 2^e stays below 2^15, and TH_FLUSH products of A 2^e and B below 2^15
+int tileScale(uint ma, uint mb)
+{
+    if (ma >= 0x7c00 || mb >= 0x7c00 || ma == 0 || mb == 0) return 0; // inf and nan pass through
+    int ea = int(max(ma >> 10, 1u)) - 14, eb = int(max(mb >> 10, 1u)) - 14; // |x| < 2^e
+    return clamp(min(15 - ea, 11 - ea - eb), -14, 15);
+}
 
 uint4 load8h(uint64_t base, uint element) { return loadAligned<16>((uint4*)(base + uint64_t(element) * 2)); }
 
@@ -322,8 +339,11 @@ struct OperandH
         }
     }
 
-    void stash(uint t, bool is_a)
+    void stash(uint t, bool is_a, uint slot)
     {
+        uint m = 0;
+        [unroll] for (uint p = 0; p < TH_ITEMS; p++) m = maxHalfBits(r[p], m);
+        InterlockedMax(hMax[2 * slot + (is_a ? 0 : 1)], m);
         if (k_contiguous)
         {
             [unroll] for (uint p = 0; p < TH_ITEMS / 2; p++)
@@ -385,12 +405,15 @@ void matmul_tiled_half_main<T : ITorchVulkan>( // built for float16 only
     uint a_base = li.y; // this thread's 8 rows: one uint4 (4 row pairs) of a K row of hA
     uint b_base = li.x; // its 16 columns: uint4s b_base and b_base + 8 (8 column pairs) of a K row of hB
 
+    if (t < 4) hMax[t] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint slot = 0;
     if (k_begin < k_end)
     {
         a.fetch(t, k_begin, k_end);
         b.fetch(t, k_begin, k_end);
-        a.stash(t, true);
-        b.stash(t, false);
+        a.stash(t, true, slot);
+        b.stash(t, false, slot);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -402,6 +425,10 @@ void matmul_tiled_half_main<T : ITorchVulkan>( // built for float16 only
             a.fetch(t, k0 + TH_K, k_end);
             b.fetch(t, k0 + TH_K, k_end);
         }
+        int e = tileScale(hMax[2 * slot], hMax[2 * slot + 1]);
+        half2 up = half2(half(asfloat(uint(127 + e) << 23)));
+        float down = asfloat(uint(127 - e) << 23);
+        if (t < 2) hMax[2 * (1 - slot) + t] = 0;
 
         [loop] for (uint kf = 0; kf < TH_K; kf += TH_FLUSH)
         {
@@ -418,7 +445,7 @@ void matmul_tiled_half_main<T : ITorchVulkan>( // built for float16 only
                 }
                 [ForceUnroll] for (uint i = 0; i < 4; i++)
                 {
-                    half2 av = bit_cast<half2>(aw[i]);
+                    half2 av = bit_cast<half2>(aw[i]) * up;
                     [ForceUnroll] for (uint j = 0; j < 8; j++)
                     {
                         part[2 * i][j] = fma(bv[j], av.xx, part[2 * i][j]);
@@ -430,8 +457,8 @@ void matmul_tiled_half_main<T : ITorchVulkan>( // built for float16 only
             {
                 [ForceUnroll] for (int j = 0; j < 8; j++)
                 {
-                    acc[i][2 * j] += float(part[i][j].x);
-                    acc[i][2 * j + 1] += float(part[i][j].y);
+                    acc[i][2 * j] = fma(float(part[i][j].x), down, acc[i][2 * j]);
+                    acc[i][2 * j + 1] = fma(float(part[i][j].y), down, acc[i][2 * j + 1]);
                 }
             }
         }
@@ -444,8 +471,9 @@ void matmul_tiled_half_main<T : ITorchVulkan>( // built for float16 only
                 b.fetch(t, k0 + TH_K, k_end);
             }
             GroupMemoryBarrierWithGroupSync();
-            a.stash(t, true);
-            b.stash(t, false);
+            slot = 1 - slot;
+            a.stash(t, true, slot);
+            b.stash(t, false, slot);
             GroupMemoryBarrierWithGroupSync();
         }
     }
