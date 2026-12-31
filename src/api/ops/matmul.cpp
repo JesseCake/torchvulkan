@@ -306,13 +306,19 @@ bool matmul_tiled_fits(DeviceContext* device, c10::ScalarType dtype, const at::T
            matmul_tiled_load(self, 0, B) != TiledLoad::NONE && matmul_tiled_load(other, 0, B) != TiledLoad::NONE;
 }
 
+// a K-major B whose N-major copy the tiled kernel can load in vectors
+bool matmul_tiled_copy_fits(const at::Tensor& other)
+{
+    return other.stride(1) == 1 && other.stride(2) != 1 && other.size(2) % 8 == 0;
+}
+
 // the tuners' tiled parameter: 0 the SIMD or dot2 kernel, 1 the tiled kernel, 2 the tiled kernel on an N-major copy
 // of a K-major B (F.linear's weight), which it loads without transposing
 std::vector<uint32_t> matmul_tiled_options(DeviceContext* device, c10::ScalarType dtype, const MatmulOperands& ops, int64_t B)
 {
     std::vector<uint32_t> options{0};
     if (matmul_tiled_fits(device, dtype, ops.self_b, ops.other_b, B)) options.push_back(1);
-    if (ops.other_b.stride(1) == 1 && ops.other_b.stride(2) != 1 && ops.other_b.size(2) % 8 == 0 &&
+    if (matmul_tiled_copy_fits(ops.other_b) && matmul_tiled_load(ops.self_b, 0, B) != TiledLoad::NONE &&
         matmul_tiled_fits(device, dtype, ops.self_b, at::empty({1, 8, 8}, ops.other_b.options()), 1))
         options.push_back(2);
     return options;
@@ -648,6 +654,11 @@ at::Tensor dispatch_matmul_simd_shader(
     bool dot2_unaligned = matmul_dot2_kind(device, result_dtype) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
     TuneKey problem = matmul_tune_key(ops, M, N, K, B)
                           .add("dot2_unaligned", dot2_unaligned)
+                          // a tiled choice holds only for operands the tiled kernel can load, the same way: strided and
+                          // expanded ones it can't read share their sizes with ones it can
+                          .add("tiled_load_a", static_cast<int64_t>(matmul_tiled_load(ops.self_b, 0, B)))
+                          .add("tiled_load_b", static_cast<int64_t>(matmul_tiled_load(ops.other_b, 0, B)))
+                          .add("tiled_copy_b", matmul_tiled_copy_fits(ops.other_b))
                           .add("packed_half", result_dtype == at::kHalf && matmul_packed_half_allowed())
                           // a split's epilogue runs after its sum, so a product with one costs a split more
                           .add("plain", plain);

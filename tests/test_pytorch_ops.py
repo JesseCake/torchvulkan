@@ -591,5 +591,27 @@ def test_float16_attention_backward_keeps_small_gradients(scale):
         assert relative_error(actual, exact) < 2 * relative_error(exact.half(), exact) + 2e-3
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m,k,n", [(8, 8, 8), (64, 64, 64), (256, 256, 256)])
+def test_matmul_choice_is_not_reused_across_layouts(m, k, n, dtype):
+    """operands of one size in different layouts: a kernel tuned for contiguous ones can't read strided or expanded ones"""
+    data = torch.randn(2 * 256 * 256 + 8, generator=torch.Generator().manual_seed(0)).to(dtype)
+    on_gpu = data.to("vulkan")
+    layouts = {
+        "contiguous": lambda t, r, c: t[:r * c].view(r, c),
+        "transposed": lambda t, r, c: t[:r * c].view(c, r).t(),
+        "expanded": lambda t, r, c: t[100].expand(r, c),
+        "expanded rows": lambda t, r, c: t[200:200 + c].expand(r, c),
+        "offset": lambda t, r, c: t[3:3 + r * c].view(r, c),
+        "strided": lambda t, r, c: t[:2 * r * c].view(r, 2 * c)[:, ::2],
+    }
+    for name_a, a in layouts.items():
+        for name_b, b in layouts.items():
+            expected = a(data, m, k).float() @ b(data, k, n).float()
+            actual = a(on_gpu, m, k) @ b(on_gpu, k, n)
+            worst = (actual.float().cpu() - expected).abs().max() / expected.abs().max()
+            assert worst < 1e-2, f"A {name_a}, B {name_b}: {worst:.3g}"
+
+
 if __name__ == '__main__':
     run_tests()
